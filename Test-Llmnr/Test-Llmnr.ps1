@@ -1,20 +1,30 @@
 <#
 .SYNOPSIS
-    Test-Llmnr.ps1 1.0.0 - checks that LLMNR is disabled. Changes no settings.
+    Test-Llmnr.ps1 1.1.0 - checks that LLMNR, mDNS and NetBIOS name
+    resolution are disabled. Changes no settings.
 
 .DESCRIPTION
-    LLMNR counts as disabled only when the policy value EnableMulticast is the
-    DWORD 0 under HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient (Group
-    Policy "Turn off multicast name resolution"). A missing value or any other
-    value counts as enabled.
+    Each of the three lets another computer answer a name query:
+
+      LLMNR    disabled only when EnableMulticast is the DWORD 0 under
+               HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient
+               (Group Policy "Turn off multicast name resolution").
+      mDNS     disabled only when EnableMDNS is the DWORD 0 under
+               HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters.
+      NetBIOS  disabled only when every IP-enabled network adapter has
+               "Disable NetBIOS over TCP/IP" (option 2). The default (0,
+               "from DHCP") counts as enabled.
+
+    A missing value counts as enabled. Only adapters that are IP-enabled at
+    the time of the run are checked.
 
     Without -ComputerName this computer is checked (PDQ Deploy). With it, the
-    same value is read on each computer over PowerShell remoting and written to
+    same settings are read on each computer over PowerShell remoting and written to
     a CSV file. Windows PowerShell 5.1.
 
     Exit code (with several computers the highest wins):
-      0 = disabled
-      1 = enabled
+      0 = all three disabled
+      1 = at least one enabled
       2 = script error
       3 = a computer could not be checked
 
@@ -61,9 +71,18 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
     Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
 }
 
-function Get-LlmnrState {
+# A registry value turns the protocol off only as the DWORD 0
+function Get-RegistryState {
     param($Value)
     if ($Value -is [int] -and $Value -eq 0) { 'Disabled' } else { 'Enabled' }
+}
+
+# One NetBIOS option per IP-enabled adapter; only 2 is off
+function Get-NetbiosState {
+    param([object[]]$Option)
+    if (-not $Option.Count) { 'Unknown' }
+    elseif (@($Option | Where-Object { $_ -ne 2 }).Count) { 'Enabled' }
+    else { 'Disabled' }
 }
 
 function Get-LlmnrExitCode {
@@ -82,7 +101,7 @@ function Split-ComputerList {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
@@ -92,18 +111,36 @@ trap { Write-Output "ERROR  $($_.Exception.Message)"; exit 2 }
 # read that fails throws, so it is never taken for a result.
 $Read = {
     $ErrorActionPreference = 'Stop'
-    $Key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Policies\Microsoft\Windows NT\DNSClient')
-    $Value = $null
-    if ($Key) {
-        $Value = $Key.GetValue('EnableMulticast')
-        $Key.Close()
+    function Get-Value {
+        param([string]$Path, [string]$Name)
+        $Key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($Path)
+        if ($Key) {
+            $Key.GetValue($Name)
+            $Key.Close()
+        }
     }
-    [pscustomobject]@{ Value = $Value }
+    $Adapters = @(Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=TRUE')
+    [pscustomobject]@{
+        Llmnr   = Get-Value 'SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast'
+        Mdns    = Get-Value 'SYSTEM\CurrentControlSet\Services\Dnscache\Parameters' 'EnableMDNS'
+        Netbios = @($Adapters | ForEach-Object { $_.TcpipNetbiosOptions })
+    }
 }
 
+# No answer: all three are unknown
 function New-Result {
-    param([string]$Computer, [string]$State, $Value, [string]$Problem)
-    [pscustomobject]@{ Computer = $Computer; State = $State; Value = "$Value"; Error = $Problem }
+    param([string]$Computer, $Answer, [string]$Problem)
+    $Result = [ordered]@{ Computer = $Computer; LLMNR = 'Unknown'; mDNS = 'Unknown'; NetBIOS = 'Unknown'
+        EnableMulticast = ''; EnableMDNS = ''; NetbiosOptions = ''; Error = $Problem }
+    if ($Answer) {
+        $Result.LLMNR = Get-RegistryState $Answer.Llmnr
+        $Result.mDNS = Get-RegistryState $Answer.Mdns
+        $Result.NetBIOS = Get-NetbiosState $Answer.Netbios
+        $Result.EnableMulticast = "$($Answer.Llmnr)"
+        $Result.EnableMDNS = "$($Answer.Mdns)"
+        $Result.NetbiosOptions = "$($Answer.Netbios)"
+    }
+    [pscustomobject]$Result
 }
 
 $Computers = @(Split-ComputerList $ComputerName)
@@ -122,14 +159,19 @@ Add-Line "=== Test-Llmnr $ScriptVersion"
 $Results = @()
 if (-not $Computers.Count) {
     try {
-        $Value = (& $Read).Value
-        $Results = @(New-Result $env:COMPUTERNAME (Get-LlmnrState $Value) $Value '')
-        $Shown = if ($null -eq $Value) { 'not set' } else { $Value }
-        Add-Line "LLMNR: $($Results[0].State) (EnableMulticast = $Shown)"
+        $Answer = & $Read
+        $Results = @(New-Result $env:COMPUTERNAME $Answer '')
+        $R = $Results[0]
+        $Llmnr = if ($null -eq $Answer.Llmnr) { 'not set' } else { $Answer.Llmnr }
+        $Mdns = if ($null -eq $Answer.Mdns) { 'not set' } else { $Answer.Mdns }
+        $Off = @($Answer.Netbios | Where-Object { $_ -eq 2 }).Count
+        Add-Line "LLMNR: $($R.LLMNR) (EnableMulticast = $Llmnr)"
+        Add-Line "mDNS: $($R.mDNS) (EnableMDNS = $Mdns)"
+        Add-Line "NetBIOS: $($R.NetBIOS) (off on $Off of $(@($Answer.Netbios).Count) adapter(s))"
     }
     catch {
-        $Results = @(New-Result $env:COMPUTERNAME 'Unknown' $null $_.Exception.Message)
-        Add-Line "ERROR  LLMNR could not be checked: $($_.Exception.Message)"
+        $Results = @(New-Result $env:COMPUTERNAME $null $_.Exception.Message)
+        Add-Line "ERROR  Could not be checked: $($_.Exception.Message)"
     }
 }
 else {
@@ -150,21 +192,21 @@ else {
 
     $Results = @(foreach ($Computer in $Computers) {
             $Answer = $Output | Where-Object { $_.PSComputerName -eq $Computer } | Select-Object -First 1
-            if ($Answer) { New-Result $Computer (Get-LlmnrState $Answer.Value) $Answer.Value '' }
-            else {
-                $Problem = if ($Failed[$Computer]) { $Failed[$Computer] } else { 'no result' }
-                New-Result $Computer 'Unknown' $null $Problem
-            }
+            $Problem = if ($Answer) { '' } elseif ($Failed[$Computer]) { $Failed[$Computer] } else { 'no result' }
+            New-Result $Computer $Answer $Problem
         })
 
-    Add-Line ('{0,-30}{1,-10}{2}' -f 'Computer', 'LLMNR', 'Problem')
-    foreach ($R in $Results) { Add-Line ('{0,-30}{1,-10}{2}' -f $R.Computer, $R.State, $R.Error).TrimEnd() }
-    $Count = @{}
-    foreach ($State in 'Disabled', 'Enabled', 'Unknown') { $Count[$State] = @($Results | Where-Object { $_.State -eq $State }).Count }
-    Add-Line "Disabled: $($Count.Disabled), enabled: $($Count.Enabled), not checked: $($Count.Unknown)"
+    $Row = '{0,-30}{1,-10}{2,-10}{3,-10}{4}'
+    Add-Line ($Row -f 'Computer', 'LLMNR', 'mDNS', 'NetBIOS', 'Problem')
+    foreach ($R in $Results) { Add-Line ($Row -f $R.Computer, $R.LLMNR, $R.mDNS, $R.NetBIOS, $R.Error).TrimEnd() }
+    foreach ($Protocol in 'LLMNR', 'mDNS', 'NetBIOS') {
+        $Count = @{}
+        foreach ($State in 'Disabled', 'Enabled', 'Unknown') { $Count[$State] = @($Results | Where-Object { $_.$Protocol -eq $State }).Count }
+        Add-Line "${Protocol} - disabled: $($Count.Disabled), enabled: $($Count.Enabled), not checked: $($Count.Unknown)"
+    }
 }
 
-$ExitCode = Get-LlmnrExitCode -State $Results.State
+$ExitCode = Get-LlmnrExitCode -State @($Results | ForEach-Object { $_.LLMNR; $_.mDNS; $_.NetBIOS })
 Write-Output $Lines
 
 if ($Computers.Count -and -not $CsvPath) {

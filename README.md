@@ -51,7 +51,7 @@ read a mail before forwarding it outside the company.
 | Script | What it does |
 |--------|--------------|
 | [Remove-OldProfiles](Remove-OldProfiles/) | Deletes local user profiles not used for N days (default 90). Report only unless `-Delete`. Runs locally (PDQ Deploy) or on remote computers with `-ComputerName`. |
-| [Test-Llmnr](Test-Llmnr/) | Read-only check that LLMNR is disabled by policy, on this computer or with `-ComputerName` on remote computers (CSV). Exit code 1 if it is on. |
+| [Test-Llmnr](Test-Llmnr/) | Read-only check that LLMNR, mDNS and NetBIOS name resolution are disabled, on this computer or with `-ComputerName` on remote computers (CSV). Exit code 1 if any is on. |
 | [Remove-OneDrive](Remove-OneDrive/) | Uninstalls OneDrive for all profiles and blocks it by policy (PDQ Deploy). Stops if files could be stranded. `-CheckOnly` changes nothing. |
 | [NFS-Delete-Audit](NFS-Delete-Audit/) | Linux / TrueNAS SCALE, Python. Logs who deletes or renames files over NFS (client IP, uid, directory, name), using kernel trace probes on nfsd. Includes a report. |
 | [SSRS-ScaleOut-F5](SSRS-ScaleOut-F5/) | Runbook plus two read-only collectors (`Get-SsrsNlbConfig.ps1` for the SSRS nodes and catalog, `Get-F5SsrsConfig.sh` for the BIG-IP). Fixes `rsExecutionNotFound` after idle time on an SSRS 2022 scale-out behind an F5 VIP: shared MachineKey, SessionTimeout, SPNs, F5 TCP idle timeout, persistence and NTLM profile, with tests and rollback. |

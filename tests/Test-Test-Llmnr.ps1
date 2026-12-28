@@ -11,10 +11,16 @@ function Assert {
     else { Write-Host "FAIL  $Name"; $script:Failed++ }
 }
 
-Assert 'value 0 is disabled' ((Get-LlmnrState -Value 0) -eq 'Disabled')
-Assert 'value 1 is enabled' ((Get-LlmnrState -Value 1) -eq 'Enabled')
-Assert 'missing value is enabled' ((Get-LlmnrState -Value $null) -eq 'Enabled')
-Assert 'string "0" is enabled' ((Get-LlmnrState -Value '0') -eq 'Enabled')
+Assert 'value 0 is disabled' ((Get-RegistryState -Value 0) -eq 'Disabled')
+Assert 'value 1 is enabled' ((Get-RegistryState -Value 1) -eq 'Enabled')
+Assert 'missing value is enabled' ((Get-RegistryState -Value $null) -eq 'Enabled')
+Assert 'string "0" is enabled' ((Get-RegistryState -Value '0') -eq 'Enabled')
+
+Assert 'every adapter off is disabled' ((Get-NetbiosState -Option 2, 2) -eq 'Disabled')
+Assert 'one adapter on is enabled' ((Get-NetbiosState -Option 2, 1) -eq 'Enabled')
+Assert 'DHCP default (0) is enabled' ((Get-NetbiosState -Option 0) -eq 'Enabled')
+Assert 'adapter without a value is enabled' ((Get-NetbiosState -Option 2, $null) -eq 'Enabled')
+Assert 'no adapter is unknown' ((Get-NetbiosState -Option @()) -eq 'Unknown')
 
 Assert 'all disabled gives 0' ((Get-LlmnrExitCode -State 'Disabled', 'Disabled') -eq 0)
 Assert 'one enabled gives 1' ((Get-LlmnrExitCode -State 'Disabled', 'Enabled') -eq 1)
@@ -29,8 +35,11 @@ Assert 'empty -ComputerName exits 2' ($LASTEXITCODE -eq 2)
 $output = powershell -NoProfile -ExecutionPolicy Bypass -File $Script
 $code = $LASTEXITCODE
 Assert 'local run exits 0 or 1' ($code -in 0, 1)
-$expected = if ($code -eq 0) { 'LLMNR: Disabled*' } else { 'LLMNR: Enabled*' }
-Assert 'local run prints a matching result line' (($output -join "`n") -like "*$expected")
+$text = $output -join "`n"
+foreach ($protocol in 'LLMNR', 'mDNS', 'NetBIOS') {
+    Assert "local run prints a $protocol line" ($text -match "(?m)^${protocol}: (Disabled|Enabled)")
+}
+Assert 'exit code matches the lines' (($code -eq 1) -eq ($text -match ': Enabled'))
 
 if ($script:Failed) { Write-Host "$script:Failed failed"; exit 1 }
 Write-Host 'All passed'
