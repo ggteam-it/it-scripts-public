@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+# SecureBoot-PK-Report output: reports, history and the alias key (real names). Never commit.
+SecureBootPK_*.csv
+*_KEY_INTERNAL.csv
+# Local settings (the repository is public)
+*.settings.psd1
+# the updater's saved GitHub token
+*.token.xml

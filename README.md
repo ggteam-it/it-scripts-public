@@ -1,0 +1,166 @@
+# gab_scripts
+
+My own admin scripts, mostly for Windows. One folder per script, each with its
+own README.
+
+## Rules for every script
+
+1. **Windows PowerShell 5.1.** Every PowerShell script must run on it.
+2. **`-Debug` mails me.** Run with `-Debug`, a script mails me its debug output
+   when it ends. The mail address and SMTP relay come from a parameter or a
+   local settings file, never from this public repository.
+   **The debug output shows no company data:** no computer, server or domain
+   names, no IP addresses, no user names, no paths or URLs with those in them,
+   and nothing else that identifies the company. This covers the mail subject and
+   text; each one is replaced by a placeholder such as `<server-1>`.
+3. **Updated with `Update-FromGitHub.ps1`.** Every script reaches a computer and
+   is updated by [Update-FromGitHub.ps1](Update-FromGitHub.ps1), not by copying
+   single files. So a script lives in its own folder here, and keeps local
+   settings in files the update does not replace (`*.settings.psd1`). See
+   [Get or update the scripts](#get-or-update-the-scripts-on-a-computer).
+4. **`-Report` updates InfraPortal.** Run with `-Report` (Linux: `--report`), a
+   script sends its console output, exit code and report files to InfraPortal.
+   Without it nothing is sent. See
+   [Script reports in InfraPortal](#script-reports-in-infraportal) for what a
+   new script has to contain.
+
+In 5.1, `-Debug` also makes `Write-Debug` stop and ask for confirmation, so read
+the switch and then reset the preference, as `Set-ServiceAccountPassword` does:
+
+```powershell
+$MailDebug = [bool]$PSBoundParameters['Debug']
+$DebugPreference = 'SilentlyContinue'
+```
+
+The scripts for Linux (Python and shell) are not PowerShell, so rule 1 does not
+apply to them. Not every older script follows rule 2 yet.
+
+A script that mails its whole report calls
+[Common/Send-DebugMail.ps1](Common/Send-DebugMail.ps1), which reads the
+settings, masks and sends.
+
+For the company data part, a script passes its mail text through
+[Common/Protect-DebugText.ps1](Common/Protect-DebugText.ps1) and sends nothing
+if that fails. It masks the names the computer and the script know, and what
+looks like a name, address or path. A company word written plainly in a log
+message (a package or collection name without quotes, say) can get through, so
+read a mail before forwarding it outside the company.
+
+## Scripts
+
+| Script | What it does |
+|--------|--------------|
+| [Remove-OldProfiles](Remove-OldProfiles/) | Deletes local user profiles not used for N days (default 90). Report only unless `-Delete`. Runs locally (PDQ Deploy) or on remote computers with `-ComputerName`. |
+| [Test-Llmnr](Test-Llmnr/) | Read-only check that LLMNR is disabled by policy, on this computer or with `-ComputerName` on remote computers (CSV). Exit code 1 if it is on. |
+| [Remove-OneDrive](Remove-OneDrive/) | Uninstalls OneDrive for all profiles and blocks it by policy (PDQ Deploy). Stops if files could be stranded. `-CheckOnly` changes nothing. |
+| [NFS-Delete-Audit](NFS-Delete-Audit/) | Linux / TrueNAS SCALE, Python. Logs who deletes or renames files over NFS (client IP, uid, directory, name), using kernel trace probes on nfsd. Includes a report. |
+| [SSRS-ScaleOut-F5](SSRS-ScaleOut-F5/) | Runbook plus two read-only collectors (`Get-SsrsNlbConfig.ps1` for the SSRS nodes and catalog, `Get-F5SsrsConfig.sh` for the BIG-IP). Fixes `rsExecutionNotFound` after idle time on an SSRS 2022 scale-out behind an F5 VIP: shared MachineKey, SessionTimeout, SPNs, F5 TCP idle timeout, persistence and NTLM profile, with tests and rollback. |
+| [Set-ServiceAccountPassword](Set-ServiceAccountPassword/) | Finds domain accounts used by services, IIS application pools and scheduled tasks on a list of servers, resets their passwords in AD, updates the servers and stores the passwords in KeePass 2.x. Report only unless `-Apply`. |
+| [VS2026-Professional-Deploy](VS2026-Professional-Deploy/) | Installs or updates Visual Studio 2026 Professional quietly from a network layout (PDQ Deploy), with pre-flight checks and a log bundle on failure. `-CheckOnly` changes nothing. |
+| [SCCM-SqlCheck](SCCM-SqlCheck/) | Read-only check of a Configuration Manager site server's SQL connection: registry settings, SQL and SMS services, one connection attempt. |
+| [SCCM-LogAudit](SCCM-LogAudit/) | Read-only health check of a Configuration Manager site server from its logs: services, errors per log with the most frequent messages, inbox backlog. |
+| [SmartcardLogon-Timing](SmartcardLogon-Timing/) | Read-only timing of recent logons on a PC with a slow smartcard logon: authentication, profile, Group Policy, scripts, Winlogon subscribers, certificate checks, and the certificate's revocation URLs. |
+
+## Get or update the scripts on a computer
+
+`Update-FromGitHub.ps1` downloads every script into its own folder, keeping your
+lists, settings and edited example files; replaced files are copied to
+`_backup\<time>\` first.
+
+The repository is public, so no token is needed. First time, in Windows PowerShell:
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+New-Item -ItemType Directory C:\Scripts\gab_scripts -Force | Out-Null
+Invoke-WebRequest https://api.github.com/repos/ggteam-it/it-scripts-public/contents/Update-FromGitHub.ps1 -Headers @{ 'User-Agent' = 'setup'; Accept = 'application/vnd.github.raw' } -OutFile C:\Scripts\gab_scripts\Update-FromGitHub.ps1 -UseBasicParsing
+Unblock-File C:\Scripts\gab_scripts\Update-FromGitHub.ps1
+C:\Scripts\gab_scripts\Update-FromGitHub.ps1
+```
+
+Later just run it again (`-WhatIf` shows what would change). Behind a proxy:
+`-Proxy http://proxy:8080`; see the script's help.
+
+Use at your own risk: run a script in its report or dry run mode first.
+
+## One settings file for all scripts
+
+Copy [gab_scripts.settings.example.psd1](gab_scripts.settings.example.psd1) to
+`gab_scripts.settings.psd1` in the top folder and fill it in once: the portal
+address for `-Report`, and the mail settings for `-Debug`. It is not in git and
+`Update-FromGitHub.ps1` never touches it.
+
+A parameter on the command line wins, then the script's own `*.settings.psd1`,
+then this file. A script reads it through
+[Common/Get-GlobalSettings.ps1](Common/Get-GlobalSettings.ps1), so a package that
+copies a single script needs that file and `gab_scripts.settings.psd1` too:
+
+```powershell
+$globalHelper = Join-Path $PSScriptRoot '..\Common\Get-GlobalSettings.ps1'
+if (Test-Path -LiteralPath $globalHelper) { . $globalHelper; $settings = Add-GlobalSettings $settings }
+```
+
+## Script reports in InfraPortal
+
+```powershell
+.\Remove-OldProfiles.ps1 -Report
+```
+
+```sh
+bash Get-F5SsrsConfig.sh <virtual-server-name> --report
+```
+
+The run then shows up on the **Script Reports** page of InfraPortal. Set the
+portal address once per computer, as `PortalUrl` in the
+[settings file for all scripts](#one-settings-file-for-all-scripts), or as a
+machine variable:
+
+```powershell
+[Environment]::SetEnvironmentVariable('INFRAPORTAL_URL', 'http://portal.corp.example', 'Machine')
+```
+
+On Linux set `INFRAPORTAL_URL`, or put the address in `~/.infraportal-url`
+(needed with `sudo`). Sign-in is explained in
+[send_portal_report.py](send_portal_report.py).
+
+- The account that runs the script must be in `InfraPortal-Users`,
+  `InfraPortal-Admins` or `InfraPortal-Reporters` on the portal server. For PDQ
+  Deploy as Local System that is the computer account.
+- A package that copies one script must also copy `Send-PortalReport.ps1`
+  (Linux: `send_portal_report.py`) into the same folder or the one above.
+- Portal down (Windows): the report is kept in `%ProgramData%\PortalReports` and
+  sent with the next `-Report` run. Linux does not keep it.
+
+### In a new PowerShell script
+
+Make this the last parameter. The variable is not called `$Report` on purpose:
+PowerShell ignores case, so it would clash with a `$report` variable.
+
+```powershell
+    [Alias('Report')]
+    [switch]$SendReport
+)
+
+# -Report: send this run to InfraPortal (through Send-PortalReport.ps1)
+if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.InvocationName -ne '.') {
+    $PortalReport = @("$PSScriptRoot\..\Send-PortalReport.ps1", "$PSScriptRoot\Send-PortalReport.ps1") |
+        Where-Object { $PSScriptRoot -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($PortalReport) {
+        & $PortalReport -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -Rest $args
+        exit $LASTEXITCODE
+    }
+    Write-Warning '-Report: Send-PortalReport.ps1 is not next to this script or one folder up. Nothing is sent.'
+}
+```
+
+- A report file is added with `$global:PortalReportFiles += @($Path)`. Never add
+  files with passwords, keys or name maps.
+- End the script with an explicit `exit 0`, so a native command does not leave
+  its own exit code behind.
+
+### In a new Linux script
+
+Take the `--report` block from
+[Get-F5SsrsConfig.sh](SSRS-ScaleOut-F5/Get-F5SsrsConfig.sh) (shell) or
+`report_to_portal` from
+[nfs_delete_audit.py](NFS-Delete-Audit/nfs_delete_audit.py) (Python). A report
+file is added by appending its path to the file named in `PORTAL_REPORT_LIST`.
