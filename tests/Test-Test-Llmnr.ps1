@@ -41,6 +41,36 @@ foreach ($protocol in 'LLMNR', 'mDNS', 'NetBIOS') {
 }
 Assert 'exit code matches the lines' (($code -eq 1) -eq ($text -match ': Enabled'))
 
+# Disabling, with stand-ins for everything that writes: nothing is changed here
+function Invoke-Change {
+    param([bool]$Apply, [int]$NetbiosReturn = 0)
+    $script:Writes = @()
+    function Test-Path { $true }
+    function New-Item { $script:Writes += 'key' }
+    function New-ItemProperty { param($Path, $Name, $Value, $PropertyType, [switch]$Force) $script:Writes += "$Name=$Value" }
+    function Get-CimInstance { [pscustomobject]@{ TcpipNetbiosOptions = 0; Index = 1 }; [pscustomobject]@{ TcpipNetbiosOptions = 2; Index = 2 } }
+    function Invoke-CimMethod {
+        param([Parameter(ValueFromPipeline)]$InputObject, $MethodName, $Arguments)
+        process { $script:Writes += "$MethodName $($InputObject.Index)=$($Arguments.TcpipNetbiosOptions)"; [pscustomobject]@{ ReturnValue = $NetbiosReturn } }
+    }
+    & $Read $Apply
+}
+
+$answer = Invoke-Change -Apply $false
+Assert 'without -Disable nothing is written' ($script:Writes.Count -eq 0 -and -not $answer.Changes)
+
+$answer = Invoke-Change -Apply $true
+Assert 'NetBIOS is turned off only on the adapter that has it on' (@($script:Writes -like 'SetTcpipNetbios*') -join '|' -eq 'SetTcpipNetbios 1=2')
+if ((Get-RegistryState $answer.Llmnr) -eq 'Enabled') { Assert 'LLMNR value is written' ($script:Writes -contains 'EnableMulticast=0') }
+if ((Get-RegistryState $answer.Mdns) -eq 'Enabled') { Assert 'mDNS value is written' ($script:Writes -contains 'EnableMDNS=0') }
+Assert 'no problem is reported when every change works' (-not $answer.Problems)
+
+$answer = Invoke-Change -Apply $true -NetbiosReturn 91
+Assert 'a refused NetBIOS change is a problem' (($answer.Problems -join '|') -like '*NetBIOS*91*')
+
+$output = powershell -NoProfile -ExecutionPolicy Bypass -File $Script -Disable -WhatIf
+Assert '-Disable -WhatIf changes nothing and still checks' (($output -join "`n") -like '*What if*' -and ($output -join "`n") -notlike '*Changed:*')
+
 if ($script:Failed) { Write-Host "$script:Failed failed"; exit 1 }
 Write-Host 'All passed'
 exit 0

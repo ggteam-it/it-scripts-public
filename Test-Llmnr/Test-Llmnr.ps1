@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Test-Llmnr.ps1 1.1.0 - checks that LLMNR, mDNS and NetBIOS name
-    resolution are disabled. Changes no settings.
+    Test-Llmnr.ps1 1.2.0 - checks that LLMNR, mDNS and NetBIOS name
+    resolution are disabled, and with -Disable turns them off.
+    WITHOUT -Disable IT CHANGES NO SETTINGS.
 
 .DESCRIPTION
     Each of the three lets another computer answer a name query:
@@ -28,6 +29,12 @@
       2 = script error
       3 = a computer could not be checked
 
+.PARAMETER Disable
+    Turns off whatever is still on (needs an elevated prompt): writes the two
+    registry values, and sets "Disable NetBIOS over TCP/IP" on every
+    IP-enabled adapter. mDNS needs a restart. Group Policy, where set, wins
+    over the local LLMNR value. -WhatIf shows what would happen.
+
 .PARAMETER ComputerName
     Computers to check: a list, or one comma separated text.
 
@@ -46,10 +53,14 @@
     .\Test-Llmnr.ps1
 
 .EXAMPLE
+    .\Test-Llmnr.ps1 -Disable -WhatIf
+
+.EXAMPLE
     .\Test-Llmnr.ps1 -ComputerName (Get-Content .\pcs.txt)
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
+    [switch]$Disable,
     [string[]]$ComputerName = @(),
     [pscredential]$Credential,
     [string]$CsvPath,
@@ -99,18 +110,14 @@ function Split-ComputerList {
         Where-Object { $_ } | Sort-Object -Unique
 }
 
-if ($MyInvocation.InvocationName -eq '.') { return }
-
-$ScriptVersion = '1.1.0'
-$MailDebug = [bool]$PSBoundParameters['Debug']
-$DebugPreference = 'SilentlyContinue'
-$ErrorActionPreference = 'Stop'
-trap { Write-Output "ERROR  $($_.Exception.Message)"; exit 2 }
-
-# Runs here or on the remote computer. A missing key or value gives $null; a
-# read that fails throws, so it is never taken for a result.
+# Runs here or on the remote computer. With $Apply it first turns off what is
+# still on. A missing key or value gives $null; a read that fails throws, so it
+# is never taken for a result.
 $Read = {
+    param([bool]$Apply)
     $ErrorActionPreference = 'Stop'
+    $DnsPolicy = 'SOFTWARE\Policies\Microsoft\Windows NT\DNSClient'
+    $DnsCache = 'SYSTEM\CurrentControlSet\Services\Dnscache\Parameters'
     function Get-Value {
         param([string]$Path, [string]$Name)
         $Key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($Path)
@@ -119,19 +126,58 @@ $Read = {
             $Key.Close()
         }
     }
-    $Adapters = @(Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=TRUE')
+    function Get-Adapters { Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=TRUE' }
+
+    $Changes = @()
+    $Problems = @()
+    if ($Apply) {
+        foreach ($Setting in @(
+                @{ Protocol = 'LLMNR'; Path = $DnsPolicy; Name = 'EnableMulticast' },
+                @{ Protocol = 'mDNS'; Path = $DnsCache; Name = 'EnableMDNS' })) {
+            $Old = Get-Value $Setting.Path $Setting.Name
+            if ($Old -is [int] -and $Old -eq 0) { continue }
+            try {
+                $Key = "HKLM:\$($Setting.Path)"
+                if (-not (Test-Path -LiteralPath $Key)) { New-Item -Path $Key -Force | Out-Null }
+                New-ItemProperty -LiteralPath $Key -Name $Setting.Name -Value 0 -PropertyType DWord -Force | Out-Null
+                $Changes += "$($Setting.Protocol): set $($Setting.Name) = 0$(if ($Setting.Protocol -eq 'mDNS') { ' (restart needed)' })"
+            }
+            catch { $Problems += "$($Setting.Protocol): $($_.Exception.Message)" }
+        }
+        foreach ($Adapter in @(Get-Adapters | Where-Object { $_.TcpipNetbiosOptions -ne 2 })) {
+            try {
+                # 0 = done, 1 = done after a restart, anything else = refused
+                $Code = ($Adapter | Invoke-CimMethod -MethodName SetTcpipNetbios -Arguments @{ TcpipNetbiosOptions = [uint32]2 }).ReturnValue
+                if ($Code -eq 0) { $Changes += 'NetBIOS: turned off on one adapter' }
+                elseif ($Code -eq 1) { $Changes += 'NetBIOS: turned off on one adapter (restart needed)' }
+                else { $Problems += "NetBIOS: Windows refused the change on one adapter (code $Code)" }
+            }
+            catch { $Problems += "NetBIOS: $($_.Exception.Message)" }
+        }
+    }
+
     [pscustomobject]@{
-        Llmnr   = Get-Value 'SOFTWARE\Policies\Microsoft\Windows NT\DNSClient' 'EnableMulticast'
-        Mdns    = Get-Value 'SYSTEM\CurrentControlSet\Services\Dnscache\Parameters' 'EnableMDNS'
-        Netbios = @($Adapters | ForEach-Object { $_.TcpipNetbiosOptions })
+        Llmnr    = Get-Value $DnsPolicy 'EnableMulticast'
+        Mdns     = Get-Value $DnsCache 'EnableMDNS'
+        Netbios  = @(Get-Adapters | ForEach-Object { $_.TcpipNetbiosOptions })
+        Changes  = $Changes
+        Problems = $Problems
     }
 }
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$ScriptVersion = '1.2.0'
+$MailDebug = [bool]$PSBoundParameters['Debug']
+$DebugPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+trap { Write-Output "ERROR  $($_.Exception.Message)"; exit 2 }
 
 # No answer: all three are unknown
 function New-Result {
     param([string]$Computer, $Answer, [string]$Problem)
     $Result = [ordered]@{ Computer = $Computer; LLMNR = 'Unknown'; mDNS = 'Unknown'; NetBIOS = 'Unknown'
-        EnableMulticast = ''; EnableMDNS = ''; NetbiosOptions = ''; Error = $Problem }
+        EnableMulticast = ''; EnableMDNS = ''; NetbiosOptions = ''; Changes = ''; Error = $Problem }
     if ($Answer) {
         $Result.LLMNR = Get-RegistryState $Answer.Llmnr
         $Result.mDNS = Get-RegistryState $Answer.Mdns
@@ -139,6 +185,8 @@ function New-Result {
         $Result.EnableMulticast = "$($Answer.Llmnr)"
         $Result.EnableMDNS = "$($Answer.Mdns)"
         $Result.NetbiosOptions = "$($Answer.Netbios)"
+        $Result.Changes = @($Answer.Changes | Where-Object { $_ }) -join '; '
+        $Result.Error = @(@($Problem) + @($Answer.Problems) | Where-Object { $_ }) -join '; '
     }
     [pscustomobject]$Result
 }
@@ -156,10 +204,27 @@ function Add-Line {
 }
 Add-Line "=== Test-Llmnr $ScriptVersion"
 
+$Apply = $false
+if ($Disable) {
+    $Target = if ($Computers.Count) { $Computers -join ', ' } else { 'this computer' }
+    $Apply = $PSCmdlet.ShouldProcess($Target, 'Disable LLMNR, mDNS and NetBIOS over TCP/IP')
+    if ($Apply -and -not $Computers.Count) {
+        $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        if (-not ([Security.Principal.WindowsPrincipal]$Identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Write-Output 'ERROR  -Disable needs an elevated prompt (Run as administrator). Nothing was changed.'
+            exit 2
+        }
+    }
+}
+
+# -WhatIf is decided above; else loading the CIM module prints what-if noise
+$WhatIfPreference = $false
+
+$ProblemCount = 0
 $Results = @()
 if (-not $Computers.Count) {
     try {
-        $Answer = & $Read
+        $Answer = & $Read $Apply
         $Results = @(New-Result $env:COMPUTERNAME $Answer '')
         $R = $Results[0]
         $Llmnr = if ($null -eq $Answer.Llmnr) { 'not set' } else { $Answer.Llmnr }
@@ -168,6 +233,9 @@ if (-not $Computers.Count) {
         Add-Line "LLMNR: $($R.LLMNR) (EnableMulticast = $Llmnr)"
         Add-Line "mDNS: $($R.mDNS) (EnableMDNS = $Mdns)"
         Add-Line "NetBIOS: $($R.NetBIOS) (off on $Off of $(@($Answer.Netbios).Count) adapter(s))"
+        foreach ($Change in $Answer.Changes) { Add-Line "Changed: $Change" }
+        foreach ($Failure in $Answer.Problems) { Add-Line "ERROR  Not changed: $Failure" }
+        $ProblemCount = @($Answer.Problems).Count
     }
     catch {
         $Results = @(New-Result $env:COMPUTERNAME $null $_.Exception.Message)
@@ -175,7 +243,7 @@ if (-not $Computers.Count) {
     }
 }
 else {
-    $Invoke = @{ ComputerName = $Computers; ScriptBlock = $Read; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'RemoteErrors' }
+    $Invoke = @{ ComputerName = $Computers; ScriptBlock = $Read; ArgumentList = $Apply; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'RemoteErrors' }
     if ($Credential) { $Invoke['Credential'] = $Credential }
     $RemoteErrors = @()
     $Output = @(Invoke-Command @Invoke)
@@ -199,6 +267,8 @@ else {
     $Row = '{0,-30}{1,-10}{2,-10}{3,-10}{4}'
     Add-Line ($Row -f 'Computer', 'LLMNR', 'mDNS', 'NetBIOS', 'Problem')
     foreach ($R in $Results) { Add-Line ($Row -f $R.Computer, $R.LLMNR, $R.mDNS, $R.NetBIOS, $R.Error).TrimEnd() }
+    foreach ($R in $Results | Where-Object { $_.Changes }) { Add-Line "$($R.Computer) changed: $($R.Changes)" }
+    $ProblemCount = @($Output | ForEach-Object { $_.Problems }).Count
     foreach ($Protocol in 'LLMNR', 'mDNS', 'NetBIOS') {
         $Count = @{}
         foreach ($State in 'Disabled', 'Enabled', 'Unknown') { $Count[$State] = @($Results | Where-Object { $_.$Protocol -eq $State }).Count }
@@ -207,6 +277,8 @@ else {
 }
 
 $ExitCode = Get-LlmnrExitCode -State @($Results | ForEach-Object { $_.LLMNR; $_.mDNS; $_.NetBIOS })
+# A change that failed is an error, even if Group Policy already covers it
+if ($ProblemCount) { $ExitCode = [Math]::Max($ExitCode, 2) }
 Write-Output $Lines
 
 if ($Computers.Count -and -not $CsvPath) {
