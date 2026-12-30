@@ -72,7 +72,7 @@ try {
     Set-Content -LiteralPath "$Temp\redirection.config" -Value "<configuration><configurationRedirection enabled='true' path='x' /></configuration>"
     Assert 'shared configuration is a problem' (@(& $Scan $Temp | Where-Object { $_.Kind -eq 'Problem' -and $_.Item -eq 'IIS' }).Count -eq 1)
 
-    # Tasks that exist once per person
+    # Tasks
     function Get-ScheduledTask {
         foreach ($T in @('User_Feed_Synchronization-{9BC4F187-1FCF-44C9-B194-B261829AE673}', 'Interactive'), @('OneDrive Standalone Update Task-S-1-5-21-1-2-3-1000', 'Interactive'),
             @('OneDrive Reporting Task-S-1-5-21-1-2-3-1000', 'Password'), @('Own job', 'Password'), @('Own interactive', 'Interactive')) {
@@ -81,7 +81,7 @@ try {
     }
     function Export-ScheduledTask { throw 'not here' }
     $Tasks = @(& $Scan $Temp | Where-Object { $_.Kind -eq 'Task' } | ForEach-Object { $_.Item }) -join '|'
-    Assert 'tasks per person are left out, unless they have a password' ($Tasks -eq '\OneDrive Reporting Task-S-1-5-21-1-2-3-1000|\Own job|\Own interactive')
+    Assert 'only tasks with a stored password are listed' ($Tasks -eq '\OneDrive Reporting Task-S-1-5-21-1-2-3-1000|\Own job')
     Remove-Item Function:\Get-ScheduledTask, Function:\Export-ScheduledTask
 
     # Reporting Services, with a stand-in for WMI
@@ -114,7 +114,7 @@ function global:Invoke-Command {
     [CmdletBinding()] param([string[]]`$ComputerName, `$ScriptBlock)
     foreach (`$C in `$ComputerName | Where-Object { `$_ -ne 'DEAD' }) {
         [pscustomobject]@{ PSComputerName = `$C; Kind = 'Service'; Item = 'SvcA'; State = 'Running'; Account = 'NODOMAIN\gone'; Sid = ''; Note = '' }
-        [pscustomobject]@{ PSComputerName = `$C; Kind = 'Task'; Item = '\TaskB'; State = 'Ready'; Account = 'NODOMAIN\gone'; Sid = ''; Note = 'no stored password' }
+        [pscustomobject]@{ PSComputerName = `$C; Kind = 'Task'; Item = '\TaskB'; State = 'Ready'; Account = 'NODOMAIN\gone'; Sid = ''; Note = '' }
         [pscustomobject]@{ PSComputerName = `$C; Kind = 'Done'; Item = ''; State = ''; Account = ''; Sid = ''; Note = '' }
     }
 }
@@ -125,7 +125,7 @@ exit `$LASTEXITCODE
     Assert 'an unreachable server exits 3' ($LASTEXITCODE -eq 3)
     Assert 'the unreachable server is named' ($Text -match 'DEAD: NOT CHECKED')
     Assert 'an excluded server is left out, a typo is reported' ($Text -match "'TYPO' matches none" -and $Text -match 'Checking 2 server')
-    Assert 'a task without a stored password is only counted' ($Text -match '1 task\(s\) without' -and $Text -notmatch 'TaskB')
+    Assert 'every place is on the screen' ($Text -match 'SvcA' -and $Text -match 'TaskB')
     $Csv = @(Import-Csv -LiteralPath "$Temp\out.csv")
     Assert 'CSV has one row per place' ($Csv.Count -eq 2 -and $Csv[0].Server -eq 'WEB1' -and $Csv[0].Account -eq 'NODOMAIN\gone')
     powershell -NoProfile -ExecutionPolicy Bypass -File $Runner 'WEB1' | Out-Null

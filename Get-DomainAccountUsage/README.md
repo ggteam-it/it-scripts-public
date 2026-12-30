@@ -29,7 +29,7 @@ PowerShell remoting (WinRM), and you need local admin rights there
 | AppPool | an IIS application pool |
 | IIS ConnectAs | a site, application or virtual directory ("Connect as") |
 | IIS Anonymous | anonymous access |
-| Task | a scheduled task ("no stored password": a password change does not affect it) |
+| Task | a scheduled task with a stored password |
 | COM+ | a COM+ application |
 | SSRS Execution | Reporting Services: the execution account |
 | SSRS Database | Reporting Services: the Windows account for its database |
@@ -38,9 +38,9 @@ PowerShell remoting (WinRM), and you need local admin rights there
 The service account of Reporting Services (or Power BI Report Server) is listed
 as Service. Set-ServiceAccountPassword changes the passwords of all four.
 
-Local and built-in accounts are left out, and so are the tasks that Windows
-(`User_Feed_Synchronization-{...}`) and OneDrive (`OneDrive ... Task-S-1-5-21-...`)
-make for every person who signs in, unless one has a stored password. "Not found" means that the server
+Local and built-in accounts are left out, and so are tasks without a stored
+password (such as OneDrive's): a password change does not affect them.
+"Not found" means that the server
 does not know the name: the account was deleted, or its domain does not answer.
 
 IIS is read from `applicationHost.config`, so the WebAdministration module is not
@@ -53,8 +53,8 @@ cluster resources.
 
 ## Output
 
-A table of the accounts, then the places of each one (tasks without a stored
-password are only counted), then the servers that could not be checked. An account can be in use on those too.
+A table of the accounts, then the places of each one, then the servers that
+could not be checked. An account can be in use on those too.
 
 The CSV has one row per place, with real names:
 `%ProgramData%\DomainAccountUsage\DomainAccountUsage_<time>.csv`, or `-CsvPath`.

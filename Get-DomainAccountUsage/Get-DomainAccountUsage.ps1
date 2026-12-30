@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Get-DomainAccountUsage.ps1 1.1.1 - finds every domain account that is used
+    Get-DomainAccountUsage.ps1 1.2.0 - finds every domain account that is used
     on the servers of an AD OU (services, IIS, scheduled tasks, COM+, Reporting
     Services) and shows when its password was last changed. READ ONLY: IT CHANGES NOTHING.
 
@@ -15,17 +15,17 @@
       IIS ConnectAs  "Connect as" account of a site, application or virtual
                      directory
       IIS Anonymous  account for anonymous access
-      Task           account of a scheduled task
+      Task           account of a scheduled task with a stored password
       COM+           identity of a COM+ application
       SSRS Execution execution account of Reporting Services / Power BI Report
                      Server (its service account is listed as Service)
       SSRS Database  Windows account it signs in to its database with
       SSRS FileShare file share account for subscriptions
 
-    Built-in and local accounts are left out, and so are the tasks that Windows
-    (User_Feed_Synchronization) and OneDrive make for every person who signs in. An account name that the server
-    cannot find (deleted, or no contact with its domain) is listed as "not
-    found".
+    Built-in and local accounts are left out, and so are tasks without a stored
+    password: a password change does not affect them. An account name that the
+    server cannot find (deleted, or no contact with its domain) is listed as
+    "not found".
 
     Exit code:
       0 = done
@@ -265,6 +265,8 @@ $Scan = {
 
     try {
         foreach ($T in Get-ScheduledTask) {
+            # Without a stored password a password change does not matter
+            if ("$($T.Principal.LogonType)" -notin 'Password', 'InteractiveOrPassword') { continue }
             $User = "$($T.Principal.UserId)"
             if (-not $User -or $User -match '^(SYSTEM|LOCAL SERVICE|NETWORK SERVICE|S-1-5-(18|19|20))$') { continue }
             # The task XML usually holds the SID, which cannot be confused with
@@ -274,10 +276,7 @@ $Scan = {
                 if ($FromXml) { $User = $FromXml }
             }
             catch { }
-            $Note = if ("$($T.Principal.LogonType)" -in 'Password', 'InteractiveOrPassword') { '' } else { 'no stored password' }
-            # Made by Windows and OneDrive for every person who signs in
-            if ($Note -and $T.TaskName -match '^(User_Feed_Synchronization-\{|OneDrive .*Task-S-1-5-21-)') { continue }
-            Add-Place 'Task' "$($T.TaskPath)$($T.TaskName)" $T.State $User $Note
+            Add-Place 'Task' "$($T.TaskPath)$($T.TaskName)" $T.State $User ''
         }
     }
     catch { New-Row 'Problem' 'scheduled tasks' '' '' '' $_.Exception.Message }
@@ -317,7 +316,7 @@ $Scan = {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-$ScriptVersion = '1.1.1'
+$ScriptVersion = '1.2.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
@@ -406,13 +405,10 @@ $ServerWidth = [int]($Servers | Measure-Object -Property Length -Maximum).Maximu
 foreach ($A in $Accounts) {
     Add-Line ''
     Add-Line "##### $($A.Account)"
-    # A password change does not affect these: only counted here
-    $Counted = @($A.Places | Where-Object { $_.Note -eq 'no stored password' })
-    foreach ($P in $A.Places | Where-Object { $_.Note -ne 'no stored password' }) {
+    foreach ($P in $A.Places) {
         $Extra = @($P.State, $P.Note | Where-Object { $_ }) -join ', '
         Add-Line ("  {0,-$ServerWidth}{1,-15}{2}{3}" -f $P.Server, $P.Kind, $P.Item, $(if ($Extra) { "  ($Extra)" }))
     }
-    if ($Counted.Count) { Add-Line "  $($Counted.Count) task(s) without a stored password, listed in the CSV only" }
 }
 if ($Problems.Count) {
     Add-Line ''
