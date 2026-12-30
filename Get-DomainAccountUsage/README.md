@@ -38,7 +38,9 @@ PowerShell remoting (WinRM), and you need local admin rights there
 The service account of Reporting Services (or Power BI Report Server) is listed
 as Service. Set-ServiceAccountPassword changes the passwords of all four.
 
-Local and built-in accounts are left out. "Not found" means that the server
+Local and built-in accounts are left out, and so are the tasks that Windows
+(`User_Feed_Synchronization-{...}`) and OneDrive (`OneDrive ... Task-S-1-5-21-...`)
+make for every person who signs in, unless one has a stored password. "Not found" means that the server
 does not know the name: the account was deleted, or its domain does not answer.
 
 IIS is read from `applicationHost.config`, so the WebAdministration module is not

@@ -72,6 +72,18 @@ try {
     Set-Content -LiteralPath "$Temp\redirection.config" -Value "<configuration><configurationRedirection enabled='true' path='x' /></configuration>"
     Assert 'shared configuration is a problem' (@(& $Scan $Temp | Where-Object { $_.Kind -eq 'Problem' -and $_.Item -eq 'IIS' }).Count -eq 1)
 
+    # Tasks that exist once per person
+    function Get-ScheduledTask {
+        foreach ($T in @('User_Feed_Synchronization-{9BC4F187-1FCF-44C9-B194-B261829AE673}', 'Interactive'), @('OneDrive Standalone Update Task-S-1-5-21-1-2-3-1000', 'Interactive'),
+            @('OneDrive Reporting Task-S-1-5-21-1-2-3-1000', 'Password'), @('Own job', 'Password'), @('Own interactive', 'Interactive')) {
+            [pscustomobject]@{ TaskName = $T[0]; TaskPath = '\'; State = 'Ready'; Principal = [pscustomobject]@{ UserId = $User; LogonType = $T[1] } }
+        }
+    }
+    function Export-ScheduledTask { throw 'not here' }
+    $Tasks = @(& $Scan $Temp | Where-Object { $_.Kind -eq 'Task' } | ForEach-Object { $_.Item }) -join '|'
+    Assert 'tasks per person are left out, unless they have a password' ($Tasks -eq '\OneDrive Reporting Task-S-1-5-21-1-2-3-1000|\Own job|\Own interactive')
+    Remove-Item Function:\Get-ScheduledTask, Function:\Export-ScheduledTask
+
     # Reporting Services, with a stand-in for WMI
     $Rs = @{ Service = 'SQLServerReportingServices'; Broken = $false; LogonType = 0 }
     function Get-CimInstance {

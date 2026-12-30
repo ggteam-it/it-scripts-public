@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Get-DomainAccountUsage.ps1 1.1.0 - finds every domain account that is used
+    Get-DomainAccountUsage.ps1 1.1.1 - finds every domain account that is used
     on the servers of an AD OU (services, IIS, scheduled tasks, COM+, Reporting
     Services) and shows when its password was last changed. READ ONLY: IT CHANGES NOTHING.
 
@@ -22,7 +22,8 @@
       SSRS Database  Windows account it signs in to its database with
       SSRS FileShare file share account for subscriptions
 
-    Built-in and local accounts are left out. An account name that the server
+    Built-in and local accounts are left out, and so are the tasks that Windows
+    (User_Feed_Synchronization) and OneDrive make for every person who signs in. An account name that the server
     cannot find (deleted, or no contact with its domain) is listed as "not
     found".
 
@@ -274,6 +275,8 @@ $Scan = {
             }
             catch { }
             $Note = if ("$($T.Principal.LogonType)" -in 'Password', 'InteractiveOrPassword') { '' } else { 'no stored password' }
+            # Made by Windows and OneDrive for every person who signs in
+            if ($Note -and $T.TaskName -match '^(User_Feed_Synchronization-\{|OneDrive .*Task-S-1-5-21-)') { continue }
             Add-Place 'Task' "$($T.TaskPath)$($T.TaskName)" $T.State $User $Note
         }
     }
@@ -314,7 +317,7 @@ $Scan = {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.1.1'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
@@ -403,7 +406,7 @@ $ServerWidth = [int]($Servers | Measure-Object -Property Length -Maximum).Maximu
 foreach ($A in $Accounts) {
     Add-Line ''
     Add-Line "##### $($A.Account)"
-    # Tasks like OneDrive's exist once per person who signed in: only counted here
+    # A password change does not affect these: only counted here
     $Counted = @($A.Places | Where-Object { $_.Note -eq 'no stored password' })
     foreach ($P in $A.Places | Where-Object { $_.Note -ne 'no stored password' }) {
         $Extra = @($P.State, $P.Note | Where-Object { $_ }) -join ', '
