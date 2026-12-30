@@ -71,6 +71,28 @@ try {
 
     Set-Content -LiteralPath "$Temp\redirection.config" -Value "<configuration><configurationRedirection enabled='true' path='x' /></configuration>"
     Assert 'shared configuration is a problem' (@(& $Scan $Temp | Where-Object { $_.Kind -eq 'Problem' -and $_.Item -eq 'IIS' }).Count -eq 1)
+
+    # Reporting Services, with a stand-in for WMI
+    $Rs = @{ Service = 'SQLServerReportingServices'; Broken = $false; LogonType = 0 }
+    function Get-CimInstance {
+        param($Namespace, $ClassName)
+        if ($ClassName -eq 'Win32_Service') { return [pscustomobject]@{ Name = $Rs.Service; State = 'Running'; StartName = $User } }
+        if ($Rs.Broken) { throw 'Invalid namespace' }
+        if ($Namespace -like '*\Admin') {
+            return [pscustomobject]@{ InstanceName = 'SSRS'; UnattendedExecutionAccount = $User; DatabaseLogonType = $Rs.LogonType; DatabaseLogonAccount = $User }
+        }
+        if ($Namespace -like '*\RS_SSRS') { return [pscustomobject]@{ Name = 'v15' }, [pscustomobject]@{ Name = 'v16' } }
+        [pscustomobject]@{ Name = 'RS_SSRS' }
+    }
+    function Get-Ssrs { @(& $Scan $Temp | Where-Object { $_.Kind -like 'SSRS*' -or $_.Item -in 'Reporting Services', $Rs.Service } | ForEach-Object { $_.Kind }) -join '|' }
+    Assert 'SSRS: service, execution and database account, each once' ((Get-Ssrs) -eq 'Service|SSRS Execution|SSRS Database')
+    $Rs.LogonType = 2
+    Assert 'SSRS: database through the service account is not listed again' ((Get-Ssrs) -eq 'Service|SSRS Execution')
+    $Rs.Broken = $true
+    Assert 'SSRS: unreadable WMI is a problem' ((Get-Ssrs) -eq 'Service|Problem')
+    $Rs.Service = 'Other'
+    Assert 'SSRS: without its service nothing is read' ((Get-Ssrs) -eq 'Service')
+    Remove-Item Function:\Get-CimInstance
     $env:COMPUTERNAME = $RealName
 
     # Whole run with a stand-in for the servers, in its own process

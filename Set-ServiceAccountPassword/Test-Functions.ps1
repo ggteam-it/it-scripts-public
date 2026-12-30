@@ -124,7 +124,7 @@ function Invoke-Scan([string]$StartName) {
     function Get-CimInstance { param($ClassName) [pscustomobject]@{ Name = 'svcA'; StartName = $StartName; State = 'Running' } }
     function Get-Service { param($Name) }
     function Get-ScheduledTask { }
-    & $ScanScript -Sid 'S-1-5-21-1-2-3-1000' -SidFunction ${function:Get-AccountSid}.ToString() -AccountName 'svc_web', 'web.service@contoso.invalid'
+    & $ScanScript -Sid 'S-1-5-21-1-2-3-1000' -SidFunction ${function:Get-AccountSid}.ToString() -AccountName 'svc_web', 'web.service@contoso.invalid' -RightCode $ServerCode
 }
 foreach ($N in 'NOSUCHDOMAIN\svc_web', 'svc_web@nosuch.invalid', 'web.service@contoso.invalid') {
     Assert "unresolved listed account is reported: $N" (@(Invoke-Scan $N | Where-Object { $_.Kind -eq 'ScanError' }).Count -eq 1)
@@ -132,6 +132,48 @@ foreach ($N in 'NOSUCHDOMAIN\svc_web', 'svc_web@nosuch.invalid', 'web.service@co
 foreach ($N in 'NOSUCHDOMAIN\other', '.\svc_web', "$env:COMPUTERNAME\svc_web", 'LocalSystem') {
     Assert "no false alarm for: $N" (@(Invoke-Scan $N | Where-Object { $_.Kind -eq 'ScanError' }).Count -eq 0)
 }
+
+# --- Reporting Services (WMI and its methods are replaced here) ---
+$Fake = @{ Service = 'SQLServerReportingServices'; Broken = $false; LogonType = 0; Result = 0; Calls = @() }
+function Invoke-Ssrs([scriptblock]$Action) {
+    function Get-Service { param($Name) if (-not $Name) { [pscustomobject]@{ Name = $Fake.Service } } }
+    function Get-ScheduledTask { }
+    function Get-CimInstance {
+        param($Namespace, $ClassName)
+        if ($ClassName -eq 'Win32_Service') { return }
+        if ($Fake.Broken) { throw 'Invalid namespace' }
+        if ($Namespace -like '*\Admin') {
+            return [pscustomobject]@{ InstanceName = 'SSRS'; UnattendedExecutionAccount = $Me.Name; FileShareAccount = $Me.Name; DatabaseLogonType = $Fake.LogonType
+                DatabaseLogonAccount = $Me.Name; DatabaseServerName = 'SQL01'; DatabaseName = 'ReportServer' }
+        }
+        if ($Namespace -like '*\RS_SSRS') { return [pscustomobject]@{ Name = 'V14' }, [pscustomobject]@{ Name = 'V15' } }
+        [pscustomobject]@{ Name = 'RS_SSRS' }
+    }
+    function Invoke-CimMethod { param($InputObject, $MethodName, $Arguments) $Fake.Calls += @{ Method = $MethodName; Values = $Arguments }; [pscustomobject]@{ HRESULT = $Fake.Result; ExtendedErrors = @("bad $($Arguments.Password)") } }
+    & $Action
+}
+$ScanSsrs = { & $ScanScript -Sid $Me.User.Value -SidFunction ${function:Get-AccountSid}.ToString() -AccountName 'x' -RightCode $ServerCode | Where-Object { $_.Kind -ne 'Done' } }
+$Items = @(Invoke-Ssrs $ScanSsrs)
+Assert 'SSRS: the three accounts are found, each once' ((@($Items | ForEach-Object { $_.Kind } | Sort-Object) -join '|') -eq 'SSRS Database|SSRS Execution|SSRS FileShare')
+Assert 'SSRS: report-only text' ((Get-PlannedAction $Items[0] $true) -eq 'would set the password')
+$Update = { & $UpdateScript -Item $Items -UserName $Me.Name -Password $Secure -Restart $true -Grant $false -RightCode $ServerCode }
+$Results = @(Invoke-Ssrs $Update)
+Assert 'SSRS: all three updated' (@($Results | Where-Object { $_.Ok -and $_.Message -eq 'password set' }).Count -eq 3 -and $Fake.Calls.Count -eq 3)
+Assert 'SSRS: every method gets the new password' (@($Fake.Calls | Where-Object { $_.Values.Password -cne $Text }).Count -eq 0)
+$Db = @($Fake.Calls | Where-Object { $_.Method -eq 'SetDatabaseConnection' })[0].Values
+Assert 'SSRS: the database connection keeps server, database, type and account' ($Db.Server -eq 'SQL01' -and $Db.DatabaseName -eq 'ReportServer' -and $Db.CredentialsType -eq 0 -and $Db.UserName -eq $Me.Name)
+Assert 'SSRS: argument names of the other two' (@($Fake.Calls | Where-Object { ($_.Method -eq 'SetUnattendedExecutionAccount' -and $_.Values.UserName -eq $Me.Name) -or ($_.Method -eq 'SetFileShareAccount' -and $_.Values.Account -eq $Me.Name) }).Count -eq 2)
+$Fake.Result = -2147220938
+$Results = @(Invoke-Ssrs $Update)
+Assert 'SSRS: an error code is a failure, without the password in the message' (@($Results | Where-Object { -not $_.Ok -and $_.Message -like '*returned -2147220938 bad `*`*`*' }).Count -eq 3)
+$Fake.Result = $null
+Assert 'SSRS: no result code is a failure' (@(Invoke-Ssrs $Update | Where-Object { -not $_.Ok }).Count -eq 3)
+$Fake.LogonType = 2
+Assert 'SSRS: database through the service account is not touched' (@(Invoke-Ssrs $ScanSsrs | Where-Object { $_.Kind -eq 'SSRS Database' }).Count -eq 0)
+$Fake.Broken = $true
+Assert 'SSRS: unreadable WMI is a scan error (stops -Apply)' ((@(Invoke-Ssrs $ScanSsrs | ForEach-Object { $_.Kind }) -join '|') -eq 'ScanError')
+$Fake.Service = 'Other'
+Assert 'SSRS: without its service nothing is read' (@(Invoke-Ssrs $ScanSsrs).Count -eq 0)
 
 # --- servers and users from an OU (the LDAP search is replaced here) ---
 function Search-Directory {

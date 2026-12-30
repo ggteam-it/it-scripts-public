@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Get-DomainAccountUsage.ps1 1.0.0 - finds every domain account that is used
-    on the servers of an AD OU (services, IIS, scheduled tasks, COM+) and shows
-    when its password was last changed. READ ONLY: IT CHANGES NOTHING.
+    Get-DomainAccountUsage.ps1 1.1.0 - finds every domain account that is used
+    on the servers of an AD OU (services, IIS, scheduled tasks, COM+, Reporting
+    Services) and shows when its password was last changed. READ ONLY: IT CHANGES NOTHING.
 
 .DESCRIPTION
     The servers are read in parallel over PowerShell remoting (WinRM), the
@@ -17,6 +17,10 @@
       IIS Anonymous  account for anonymous access
       Task           account of a scheduled task
       COM+           identity of a COM+ application
+      SSRS Execution execution account of Reporting Services / Power BI Report
+                     Server (its service account is listed as Service)
+      SSRS Database  Windows account it signs in to its database with
+      SSRS FileShare file share account for subscriptions
 
     Built-in and local accounts are left out. An account name that the server
     cannot find (deleted, or no contact with its domain) is listed as "not
@@ -213,7 +217,8 @@ $Scan = {
     }
 
     try {
-        foreach ($S in Get-CimInstance -ClassName Win32_Service) { Add-Place 'Service' $S.Name $S.State $S.StartName '' }
+        $Services = @(Get-CimInstance -ClassName Win32_Service)
+        foreach ($S in $Services) { Add-Place 'Service' $S.Name $S.State $S.StartName '' }
     }
     catch { New-Row 'Problem' 'services' '' '' '' $_.Exception.Message }
 
@@ -281,12 +286,35 @@ $Scan = {
     }
     catch { New-Row 'Problem' 'COM+' '' '' '' $_.Exception.Message }
 
+    # Only with its service: an uninstalled version can leave its WMI part behind
+    if (@($Services | Where-Object { $_.Name -match '^(SQLServerReportingServices|PowerBIReportServer|ReportServer(\$.+)?)$' }).Count) {
+        try {
+            $Root = 'root\Microsoft\SqlServer\ReportServer'
+            $Known = @{}
+            foreach ($Instance in Get-CimInstance -Namespace $Root -ClassName __NAMESPACE | Where-Object { $_.Name -like 'RS_*' }) {
+                foreach ($Version in Get-CimInstance -Namespace "$Root\$($Instance.Name)" -ClassName __NAMESPACE | Where-Object { $_.Name -match '^v\d+$' }) {
+                    foreach ($R in Get-CimInstance -Namespace "$Root\$($Instance.Name)\$($Version.Name)\Admin" -ClassName MSReportServer_ConfigurationSetting) {
+                        if ($Known.ContainsKey($R.InstanceName)) { continue }
+                        $Known[$R.InstanceName] = $true
+                        Add-Place 'SSRS Execution' $R.InstanceName '' $R.UnattendedExecutionAccount ''
+                        # 0 = Windows account, 1 = SQL login, 2 = the service account
+                        if ("$($R.DatabaseLogonType)" -eq '0') { Add-Place 'SSRS Database' $R.InstanceName '' $R.DatabaseLogonAccount '' }
+                        # Not in every version
+                        Add-Place 'SSRS FileShare' $R.InstanceName '' $R.FileShareAccount ''
+                    }
+                }
+            }
+            if (-not $Known.Count) { throw 'the service exists, but WMI shows no instance' }
+        }
+        catch { New-Row 'Problem' 'Reporting Services' '' '' '' $_.Exception.Message }
+    }
+
     New-Row 'Done' '' '' '' '' ''
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
@@ -417,7 +445,7 @@ if ($MailDebug) {
         . $Helper
         # Every name in the report must be masked
         $Known = @{}
-        foreach ($P in $Places) { foreach ($Part in $P.Item -split '[\\/]') { if ($Part) { $Known[$Part] = 'item' } } }
+        foreach ($P in $Places) { foreach ($Part in $P.Item -split '[\\/]') { if ($Part -and $Part -notin 'SSRS', 'PBIRS', 'MSSQLSERVER') { $Known[$Part] = 'item' } } }
         foreach ($Name in $Names + $Excluded) {
             $Known[$Name] = 'computer'
             if ($Name -notmatch '^[\d.]+$|:') { $Known[$Name.Split('.')[0]] = 'computer' }

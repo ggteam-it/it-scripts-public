@@ -31,6 +31,12 @@ PowerShell remoting (WinRM), and you need local admin rights there
 | IIS Anonymous | anonymous access |
 | Task | a scheduled task ("no stored password": a password change does not affect it) |
 | COM+ | a COM+ application |
+| SSRS Execution | Reporting Services: the execution account |
+| SSRS Database | Reporting Services: the Windows account for its database |
+| SSRS FileShare | Reporting Services: the file share account (not in every version) |
+
+The service account of Reporting Services (or Power BI Report Server) is listed
+as Service. Set-ServiceAccountPassword changes the passwords of all four.
 
 Local and built-in accounts are left out. "Not found" means that the server
 does not know the name: the account was deleted, or its domain does not answer.
@@ -39,7 +45,8 @@ IIS is read from `applicationHost.config`, so the WebAdministration module is no
 needed. A server with an IIS shared configuration is reported as a problem.
 
 **Not covered:** `web.config` files and connection strings, SQL Server
-credentials and jobs, stored credentials, mapped drives, automatic logon,
+credentials and jobs, accounts saved in Reporting Services data sources and
+subscriptions, stored credentials, mapped drives, automatic logon,
 cluster resources.
 
 ## Output

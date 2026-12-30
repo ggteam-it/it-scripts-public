@@ -1,8 +1,9 @@
 # Set-ServiceAccountPassword
 
 Finds where domain accounts are used on a list of servers (Windows services,
-IIS application pools, scheduled tasks), resets their passwords in Active
-Directory, updates the servers and keeps the new passwords in KeePass 2.x.
+IIS application pools, scheduled tasks, Reporting Services), resets their
+passwords in Active Directory, updates the servers and keeps the new passwords
+in KeePass 2.x.
 
 **Without `-Apply` it only reports.**
 
@@ -60,13 +61,34 @@ in AD or the password store cannot be written. Then, one user at a time:
    `!#*+-=?@_`)
 2. saves it in KeePass and/or the CSV file
 3. resets it in AD (if that fails, the KeePass password is put back)
-4. sets it on every service, application pool and task
+4. sets it on every service, application pool, task and Reporting Services
+   account
 5. restarts running services (and the services that depend on them) and
    recycles started application pools
 6. unlocks the account if it got locked meanwhile
 
 A user found on none of the servers is not changed. The script refuses to
 change the account it runs with.
+
+### Reporting Services
+
+On servers with Reporting Services (or Power BI Report Server) these accounts are
+found and updated too, through its WMI provider:
+
+| Type | Account |
+|------|---------|
+| Service | the service account, like any other service (restarted) |
+| SSRS Execution | the execution account (unattended reports) |
+| SSRS Database | the account for the report server database, when it is a Windows account |
+| SSRS FileShare | the file share account for subscriptions |
+
+The last three need no restart by this script. In a scale-out, list **every
+node** in `-Servers`. Accounts saved inside data sources and subscriptions are
+not found: change those in the web portal. If Reporting Services is installed
+but cannot be read, `-Apply` stops before the first change.
+
+**Not yet tried on a real report server:** start with one test server, then open
+a report and check the connection in Report Server Configuration Manager.
 
 ## Report and debug bundle
 
@@ -153,6 +175,7 @@ which makes a new password. A server that was skipped with
 ## Not covered
 
 Local accounts, gMSA, IIS "Connect as" credentials, SQL Server internals,
+accounts saved in Reporting Services data sources and subscriptions,
 cluster resources, COM+, mapped drives, stored credentials.
 
 `Test-Functions.ps1` checks the parts that need no server.

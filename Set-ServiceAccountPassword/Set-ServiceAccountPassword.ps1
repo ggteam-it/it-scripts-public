@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.5.1 - finds where domain accounts are used
-    on a list of servers (services, IIS application pools, scheduled tasks),
-    resets their passwords in Active Directory, updates the servers and keeps
-    the new passwords in KeePass 2.x.
+    Set-ServiceAccountPassword.ps1 1.8.0 - finds where domain accounts are used
+    on a list of servers (services, IIS application pools, scheduled tasks,
+    Reporting Services), resets their passwords in Active Directory, updates
+    the servers and keeps the new passwords in KeePass 2.x.
 
 .DESCRIPTION
     Runs on an admin computer with Windows PowerShell 5.1, KeePass 2.x, access
@@ -16,8 +16,8 @@
     nowhere.
 
     With -Apply, one user at a time: generate a 20 character password, save it
-    to KeePass and/or a CSV file, reset it in AD, update the services, pools
-    and tasks, restart what was running. Nothing is changed when a server
+    to KeePass and/or a CSV file, reset it in AD, update the services, pools,
+    tasks and Reporting Services accounts, restart what was running. Nothing is changed when a server
     cannot be reached, a user is not in AD or the password store cannot be
     written. A user found on none of the servers is not changed.
 
@@ -165,7 +165,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.7.1'
+$ScriptVersion = '1.8.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -585,6 +585,20 @@ $ScanScript = {
     }
     catch { New-Usage 'ScanError' '' 'scheduled tasks' '' "$($_.Exception.Message)" $false }
 
+    # The service account of Reporting Services is found as a service above
+    try {
+        foreach ($R in Get-SsrsInstance) {
+            $Names = [ordered]@{ 'SSRS Execution' = $R.UnattendedExecutionAccount; 'SSRS FileShare' = $R.FileShareAccount }
+            # 0 = Windows account, 1 = SQL login, 2 = the service account
+            if ("$($R.DatabaseLogonType)" -eq '0') { $Names['SSRS Database'] = $R.DatabaseLogonAccount }
+            foreach ($Kind in $Names.Keys) {
+                $Found = Find-Sid "$($Names[$Kind])"
+                if ($Found -and $Sid -contains $Found) { New-Usage $Kind $Found $R.InstanceName '' '' $true }
+            }
+        }
+    }
+    catch { New-Usage 'ScanError' '' 'Reporting Services' '' "$($_.Exception.Message)" $false }
+
     foreach ($N in $Unresolved.Keys) { New-Usage 'ScanError' '' "account $N" '' 'the name cannot be resolved on this server' $false }
     New-Usage 'Done' '' '' '' '' $false
 }
@@ -658,6 +672,27 @@ function Grant-LogonRight {
 }
 '@
 
+# Settings objects of the Reporting Services / Power BI Report Server instances
+# on this computer. Runs on the server, passed there as text like the code above.
+$SsrsCode = @'
+function Get-SsrsInstance {
+    # Only with its service: an uninstalled version can leave its WMI part behind
+    $Service = @(Get-Service | Where-Object { $_.Name -match '^(SQLServerReportingServices|PowerBIReportServer|ReportServer(\$.+)?)$' })
+    if (-not $Service.Count) { return }
+    $Root = 'root\Microsoft\SqlServer\ReportServer'
+    $Seen = @{}
+    foreach ($I in Get-CimInstance -Namespace $Root -ClassName __NAMESPACE | Where-Object { $_.Name -like 'RS_*' }) {
+        foreach ($V in Get-CimInstance -Namespace "$Root\$($I.Name)" -ClassName __NAMESPACE | Where-Object { $_.Name -match '^v\d+$' }) {
+            foreach ($R in Get-CimInstance -Namespace "$Root\$($I.Name)\$($V.Name)\Admin" -ClassName MSReportServer_ConfigurationSetting) {
+                if (-not $Seen.ContainsKey($R.InstanceName)) { $Seen[$R.InstanceName] = $true; $R }
+            }
+        }
+    }
+    if (-not $Seen.Count) { throw 'the Reporting Services service exists, but WMI shows no instance' }
+}
+'@
+$ServerCode = "$LogonRightCode`r`n$SsrsCode"
+
 # Puts the password into every item of one user and restarts what was running
 $UpdateScript = {
     param([object[]]$Item, [string]$UserName, [Security.SecureString]$Password, [bool]$Restart, [bool]$Grant, [string]$RightCode)
@@ -676,6 +711,22 @@ $UpdateScript = {
                 $Svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($I.Name -replace "'", "\'")'"
                 $R = Invoke-CimMethod -InputObject $Svc -MethodName Change -Arguments @{ StartName = $Svc.StartName; StartPassword = $Plain }
                 if ($R.ReturnValue -ne 0) { throw "Win32_Service.Change returned $($R.ReturnValue)" }
+            }
+            elseif ($I.Kind -like 'SSRS *') {
+                $Rs = Get-SsrsInstance | Where-Object { $_.InstanceName -eq $I.Name } | Select-Object -First 1
+                if (-not $Rs) { throw 'Reporting Services instance not found' }
+                # The names stay as they are, only the password is new
+                $Method, $Values = switch ($I.Kind) {
+                    'SSRS Execution' { 'SetUnattendedExecutionAccount', @{ UserName = $Rs.UnattendedExecutionAccount; Password = $Plain } }
+                    'SSRS FileShare' { 'SetFileShareAccount', @{ Account = $Rs.FileShareAccount; Password = $Plain } }
+                    'SSRS Database' {
+                        'SetDatabaseConnection', @{ Server = $Rs.DatabaseServerName; DatabaseName = $Rs.DatabaseName
+                            CredentialsType = $Rs.DatabaseLogonType; UserName = $Rs.DatabaseLogonAccount; Password = $Plain }
+                    }
+                }
+                $R = Invoke-CimMethod -InputObject $Rs -MethodName $Method -Arguments $Values
+                # No HRESULT at all is a failure too
+                if ($null -eq $R.HRESULT -or $R.HRESULT -ne 0) { throw "$Method returned $($R.HRESULT) $($R.ExtendedErrors -join '; ')" }
             }
             elseif ($I.Kind -eq 'AppPool') {
                 Set-ItemProperty -LiteralPath "IIS:\AppPools\$($I.Name)" -Name processModel.password -Value $Plain
@@ -737,7 +788,7 @@ function Find-AccountUsage {
     $Invoke = @{
         ComputerName = $Server
         ScriptBlock  = $ScanScript
-        ArgumentList = @($Account | ForEach-Object { $_.Sid }), ${function:Get-AccountSid}.ToString(), $Names, $LogonRightCode
+        ArgumentList = @($Account | ForEach-Object { $_.Sid }), ${function:Get-AccountSid}.ToString(), $Names, $ServerCode
         ErrorAction  = 'SilentlyContinue'
         ErrorVariable = 'ScanErrors'
     }
@@ -774,7 +825,7 @@ function Update-AccountUsage {
         $Invoke = @{
             ComputerName = $Server
             ScriptBlock  = $UpdateScript
-            ArgumentList = @($Group.Group), $UserName, $Password, $Restart, $Grant, $LogonRightCode
+            ArgumentList = @($Group.Group), $UserName, $Password, $Restart, $Grant, $ServerCode
         }
         if ($Credential) { $Invoke['Credential'] = $Credential }
         try {
@@ -1058,7 +1109,7 @@ function Send-DebugMail {
 # One console line: server, type, the rest. Always a space between them.
 function Format-UsageLine {
     param([string]$Server, [int]$Width, [string]$Kind, [string]$Text)
-    return "  $($Server.PadRight($Width)) $($Kind.PadRight(8)) $Text"
+    return "  $($Server.PadRight($Width)) $($Kind.PadRight(14)) $Text"
 }
 
 # What -Apply would do with one place; the same rules as $UpdateScript
@@ -1237,9 +1288,10 @@ Write-Log "Checking $($ServerList.Count) server(s)..."
 $Watch = [Diagnostics.Stopwatch]::StartNew()
 $Scan = Find-AccountUsage -Server $ServerList -Account $Accounts -Credential $Credential
 Write-Log "Scan took $([int]$Watch.Elapsed.TotalSeconds) s: $(@($Scan.Usage).Count) place(s), $(@($Scan.Unreachable).Count) problem(s)" 'DEBUG'
-$KindAlias = @{ Service = 'svc'; AppPool = 'pool'; Task = 'task' }
+$KindAlias = @{ Service = 'svc'; AppPool = 'pool'; Task = 'task'; 'SSRS Execution' = 'ssrs'; 'SSRS FileShare' = 'ssrs'; 'SSRS Database' = 'ssrs' }
 foreach ($U in $Scan.Usage) {
-    Add-MaskName $KindAlias[$U.Kind] $U.Name
+    # The standard instance names say nothing, and SSRS is also in the type
+    if ($U.Kind -notlike 'SSRS *' -or $U.Name -notin 'SSRS', 'PBIRS', 'MSSQLSERVER') { Add-MaskName $KindAlias[$U.Kind] $U.Name }
     if ($U.Path) { foreach ($Part in ($U.Path -split '\\')) { Add-MaskName 'folder' $Part } }
     $Result = if ($U.CanUpdate) { 'not changed' } else { 'no stored password - not changed' }
     $U | Add-Member -NotePropertyMembers @{ Result = $Result; Ok = $null } -Force
