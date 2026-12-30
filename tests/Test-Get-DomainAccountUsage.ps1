@@ -130,6 +130,27 @@ exit `$LASTEXITCODE
     Assert 'CSV has one row per place' ($Csv.Count -eq 2 -and $Csv[0].Server -eq 'WEB1' -and $Csv[0].Account -eq 'NODOMAIN\gone')
     powershell -NoProfile -ExecutionPolicy Bypass -File $Runner 'WEB1' | Out-Null
     Assert 'everything checked exits 0' ($LASTEXITCODE -eq 0)
+
+    # A run with accounts that are in AD: a copy of the script with a stand-in for the lookup
+    $Copy = "$Temp\copy.ps1"
+    $StandIn = "function Get-AccountInfo { param(`$Account, `$Sid, `$Credential) ConvertTo-AccountInfo -Values @{ pwdlastset = '$($Set.ToFileTime())'; useraccountcontrol = '512'
+        objectcategory = `$(if (`$Account -like '*`$') { 'CN=ms-DS-Group-Managed-Service-Account,CN=Schema' } else { 'CN=Person,CN=Schema' }) } }`r`nfunction Get-RealAccountInfo {"
+    Set-Content -LiteralPath $Copy -Value (Get-Content -LiteralPath $Script -Raw).Replace('function Get-AccountInfo {', $StandIn)
+    Set-Content -LiteralPath $Runner -Value @"
+function global:Invoke-Command {
+    [CmdletBinding()] param([string[]]`$ComputerName, `$ScriptBlock)
+    [pscustomobject]@{ PSComputerName = 'WEB1'; Kind = 'Service'; Item = 'SvcA'; State = 'Running'; Account = 'CONTOSO\svc_a'; Sid = 'S-1-5-21-1-2-3-1'; Note = '' }
+    [pscustomobject]@{ PSComputerName = 'WEB1'; Kind = 'Service'; Item = 'SvcG'; State = 'Running'; Account = 'CONTOSO\gmsa_b`$'; Sid = 'S-1-5-21-1-2-3-2'; Note = '' }
+    [pscustomobject]@{ PSComputerName = 'WEB1'; Kind = 'Done'; Item = ''; State = ''; Account = ''; Sid = ''; Note = '' }
+}
+& '$Copy' -ComputerName WEB1 -CsvPath '$Temp\out2.csv'
+exit `$LASTEXITCODE
+"@
+    $Text = (powershell -NoProfile -ExecutionPolicy Bypass -File $Runner) -join "`n"
+    Assert 'a gMSA is counted, not listed' ($LASTEXITCODE -eq 0 -and $Text -match '1 managed service account' -and $Text -match '1 account\(s\) in 1 place' -and $Text -match 'svc_a' -and $Text -notmatch 'gmsa_b|SvcG')
+    $Csv = @(Import-Csv -LiteralPath "$Temp\out2.csv")
+    Assert 'a gMSA is not in the CSV' ($Csv.Count -eq 1 -and $Csv[0].Account -eq 'CONTOSO\svc_a')
+
     powershell -NoProfile -ExecutionPolicy Bypass -File $Script | Out-Null
     Assert 'no server given exits 2' ($LASTEXITCODE -eq 2)
 }

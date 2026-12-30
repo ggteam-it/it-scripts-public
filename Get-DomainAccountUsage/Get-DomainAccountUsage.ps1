@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Get-DomainAccountUsage.ps1 1.2.0 - finds every domain account that is used
+    Get-DomainAccountUsage.ps1 1.3.0 - finds every domain account that is used
     on the servers of an AD OU (services, IIS, scheduled tasks, COM+, Reporting
     Services) and shows when its password was last changed. READ ONLY: IT CHANGES NOTHING.
 
@@ -25,7 +25,8 @@
     Built-in and local accounts are left out, and so are tasks without a stored
     password: a password change does not affect them. An account name that the
     server cannot find (deleted, or no contact with its domain) is listed as
-    "not found".
+    "not found". Managed service accounts (gMSA) are only counted: AD changes
+    their passwords itself.
 
     Exit code:
       0 = done
@@ -316,7 +317,7 @@ $Scan = {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.3.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
@@ -388,6 +389,10 @@ $Accounts = @(foreach ($Group in $Places | Group-Object { if ($_.Sid) { $_.Sid }
         [pscustomobject]@{ Account = $First.Account; Info = $Info; Places = @($Group.Group | Sort-Object Server, Kind, Item)
             Servers = @($Group.Group | Select-Object -ExpandProperty Server -Unique).Count }
     })
+# AD changes the password of a managed service account itself
+$Managed = @($Accounts | Where-Object { $_.Info.Type -eq 'gMSA' })
+$Accounts = @($Accounts | Where-Object { $_.Info.Type -ne 'gMSA' })
+$Places = @($Accounts | ForEach-Object { $_.Places })
 # Oldest password first, accounts without a date at the end
 $Accounts = @($Accounts | Sort-Object @{ e = { $null -eq $_.Info.AgeDays } }, @{ e = { $_.Info.AgeDays }; Descending = $true }, Account)
 
@@ -416,6 +421,7 @@ if ($Problems.Count) {
     foreach ($P in $Problems) { Add-Line "WARN   $P" }
 }
 Add-Line ''
+if ($Managed.Count) { Add-Line "$($Managed.Count) managed service account(s) (gMSA) left out: AD changes their passwords itself." }
 Add-Line "$($Accounts.Count) account(s) in $($Places.Count) place(s) on $($Servers.Count) server(s), $($Problems.Count) problem(s)."
 $ExitCode = if ($Problems.Count) { 3 } else { 0 }
 

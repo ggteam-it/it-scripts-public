@@ -40,7 +40,8 @@ as Service. Set-ServiceAccountPassword changes the passwords of all four.
 
 Local and built-in accounts are left out, and so are tasks without a stored
 password (such as OneDrive's): a password change does not affect them.
-"Not found" means that the server
+Managed service accounts (gMSA) are only counted: AD changes their passwords
+itself. "Not found" means that the server
 does not know the name: the account was deleted, or its domain does not answer.
 
 IIS is read from `applicationHost.config`, so the WebAdministration module is not
