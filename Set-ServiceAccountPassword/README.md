@@ -151,7 +151,7 @@ allowed to reset these passwords.
 
 ## CSV import
 
-In KeePass: File > Import > Generic CSV Importer. Separator `,`, text
+With [Import-KeePassCsv](../Import-KeePassCsv/), or by hand in KeePass: File > Import > Generic CSV Importer. Separator `,`, text
 qualifier `"`, **untick "Interpret `\` as an escape character"** (user names
 contain `\`), skip the first row, and map the columns `Title, UserName,
 Password, URL, Notes`. Then delete the CSV file.
