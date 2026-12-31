@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Set-ServiceAccountPassword.ps1 1.8.0 - finds where domain accounts are used
+    Set-ServiceAccountPassword.ps1 1.9.0 - finds where domain accounts are used
     on a list of servers (services, IIS application pools, scheduled tasks,
     Reporting Services), resets their passwords in Active Directory, updates
     the servers and keeps the new passwords in KeePass 2.x.
@@ -17,7 +17,8 @@
 
     With -Apply, one user at a time: generate a 20 character password, save it
     to KeePass and/or a CSV file, reset it in AD, update the services, pools,
-    tasks and Reporting Services accounts, restart what was running. Nothing is changed when a server
+    tasks and Reporting Services accounts (those saved in its data sources and
+    subscriptions too), restart what was running. Nothing is changed when a server
     cannot be reached, a user is not in AD or the password store cannot be
     written. A user found on none of the servers is not changed.
 
@@ -165,7 +166,7 @@ if ($SendReport -and -not $env:PORTAL_REPORT_ACTIVE -and $MyInvocation.Invocatio
 }
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.8.0'
+$ScriptVersion = '1.9.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 
@@ -539,7 +540,8 @@ $ScanScript = {
         return $Found
     }
     function New-Usage($Kind, $Sid, $Name, $Path, $State, $CanUpdate) {
-        [pscustomobject]@{ Kind = $Kind; Sid = $Sid; Name = $Name; Path = $Path; State = "$State"; CanUpdate = [bool]$CanUpdate; LogonRight = $null }
+        [pscustomobject]@{ Kind = $Kind; Sid = $Sid; Name = $Name; Path = $Path; State = "$State"; CanUpdate = [bool]$CanUpdate; LogonRight = $null
+            Instance = ''; ItemPath = ''; ItemKey = '' }
     }
 
     try {
@@ -595,6 +597,29 @@ $ScanScript = {
                 $Found = Find-Sid "$($Names[$Kind])"
                 if ($Found -and $Sid -contains $Found) { New-Usage $Kind $Found $R.InstanceName '' '' $true }
             }
+            # Accounts saved in its data sources and subscriptions
+            try {
+                $Web = Connect-ReportServer $R
+                # Another name can be a load balancer: no password over plain http to it
+                $Plain = $Web.Url -like 'http:*' -and $Web.Url -notlike 'http://localhost*'
+                foreach ($Saved in Get-SsrsSaved $Web) {
+                    if ($Saved.Problem) {
+                        $Usage = New-Usage $Saved.Kind '' $Saved.Name '' $Saved.Problem $false
+                        $Usage.ItemPath = $Saved.ItemPath
+                        $Usage
+                        continue
+                    }
+                    $Found = Find-Sid $Saved.Account
+                    if ($Found -and $Sid -contains $Found) {
+                        $Usage = New-Usage $Saved.Kind $Found $Saved.Name '' $(if ($Saved.ByHand -or $Plain) { 'by hand' }) $true
+                        $Usage.Instance = $R.InstanceName
+                        $Usage.ItemPath = $Saved.ItemPath
+                        $Usage.ItemKey = $Saved.ItemKey
+                        $Usage
+                    }
+                }
+            }
+            catch { New-Usage 'ScanError' '' 'Reporting Services data sources and subscriptions' '' "$($_.Exception.GetBaseException().Message)" $false }
         }
     }
     catch { New-Usage 'ScanError' '' 'Reporting Services' '' "$($_.Exception.Message)" $false }
@@ -690,6 +715,166 @@ function Get-SsrsInstance {
     }
     if (-not $Seen.Count) { throw 'the Reporting Services service exists, but WMI shows no instance' }
 }
+
+# The web service of a report server, asked on the server itself
+function Connect-ReportServer($Setting) {
+    $Reserved = Invoke-CimMethod -InputObject $Setting -MethodName ListReservedUrls
+    $Urls = @(for ($i = 0; $i -lt @($Reserved.Application).Count; $i++) {
+            if (@($Reserved.Application)[$i] -eq 'ReportServerWebService') { @($Reserved.UrlString)[$i] -replace '://[+*]', '://localhost' }
+        })
+    if ([int]$Setting.SecureConnectionLevel -gt 0) { $Urls = @($Urls | Where-Object { $_ -like 'https:*' }) }
+    # localhost first: the new passwords then stay on this computer
+    $Urls = @($Urls | Sort-Object { $_ -notlike '*://localhost*' }, { $_ -like 'https:*' } | Select-Object -Unique)
+    if (-not $Urls.Count) { throw 'no URL of the web service found' }
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $Message = ''
+    foreach ($Url in $Urls) {
+        $Url = "$($Url.TrimEnd('/'))/$($Setting.VirtualDirectoryReportServer)/ReportService2010.asmx"
+        # The certificate is not made out to localhost
+        if ($Url -like 'https://localhost*') {
+            if (-not ('LocalhostCertificate' -as [type])) {
+                Add-Type -TypeDefinition @"
+public static class LocalhostCertificate {
+    public static void Accept() {
+        System.Net.ServicePointManager.ServerCertificateValidationCallback = (sender, cert, chain, errors) => {
+            var request = sender as System.Net.HttpWebRequest;
+            return errors == System.Net.Security.SslPolicyErrors.None || (request != null && request.RequestUri.IsLoopback);
+        };
+    }
+}
+"@
+            }
+            [LocalhostCertificate]::Accept()
+        }
+        try {
+            $Service = New-WebServiceProxy -Uri "${Url}?wsdl" -UseDefaultCredential
+            $Service.Url = $Url
+            $Service.Timeout = 600000
+            return $Service
+        }
+        catch { if (-not $Message) { $Message = $_.Exception.GetBaseException().Message } }
+    }
+    throw $Message
+}
+
+function Get-DataDriven($Service, [string]$Id) {
+    $Delivery = $Plan = $Text = $Active = $Status = $Type = $Match = $Values = $null
+    [void]$Service.GetDataDrivenSubscriptionProperties($Id, [ref]$Delivery, [ref]$Plan, [ref]$Text, [ref]$Active, [ref]$Status, [ref]$Type, [ref]$Match, [ref]$Values)
+    @{ Delivery = $Delivery; Plan = $Plan; Description = $Text; EventType = $Type; MatchData = $Match; Parameters = $Values }
+}
+
+# The account a file share subscription is saved with; $null without one
+function Get-ShareSetting($Delivery, [string]$Name) {
+    if ($Delivery.Extension -ne 'Report Server FileShare') { return }
+    foreach ($P in $Delivery.ParameterValues) { if ($P.Name -eq $Name) { return "$($P.Value)" } }
+}
+
+# Every account saved in a data source or subscription. Those with a Problem are
+# ScanError (could not be read) or Note (this script never reads them).
+# ItemKey: name of a data source inside a report, or ID of a subscription.
+function Get-SsrsSaved($Service) {
+    $New = {
+        param($Kind, $Name, $Account, $ItemPath, $ItemKey, $ByHand, $Problem)
+        [pscustomobject]@{ Kind = $Kind; Name = $Name; Account = "$Account"; ItemPath = "$ItemPath"; ItemKey = "$ItemKey"; ByHand = [bool]$ByHand; Problem = "$Problem" }
+    }
+    # A login of the database is not a Windows account; a reference to a shared
+    # data source has no account of its own
+    $IsWindows = { param($D) "$($D.CredentialRetrieval)" -eq 'Store' -and $D.UserName -and ($D.WindowsCredentials -or $D.UserName -like '*\*') }
+    if (-not @($Service.GetPermissions('/')).Count) { throw 'no rights on the report folders' }
+
+    foreach ($I in $Service.ListChildren('/', $true)) {
+        try {
+            if ($I.TypeName -eq 'DataSource') {
+                $D = $Service.GetDataSourceContents($I.Path)
+                if (& $IsWindows $D) { & $New 'SSRS DataSource' $I.Path $D.UserName $I.Path }
+            }
+            elseif ($I.TypeName -eq 'Report') {
+                foreach ($S in $Service.GetItemDataSources($I.Path)) {
+                    if (& $IsWindows $S.Item) { & $New 'SSRS DataSource' "$($I.Path) ($($S.Name))" $S.Item.UserName $I.Path $S.Name }
+                }
+            }
+            elseif ($I.TypeName -eq 'PowerBIReport') { & $New 'Note' 'Power BI report' '' $I.Path '' $false "$($I.Path): its data sources are not checked by this script" }
+        }
+        catch { & $New 'ScanError' 'a Reporting Services data source' '' $I.Path '' $false "$($I.Path): $($_.Exception.GetBaseException().Message)" }
+    }
+
+    try { $Subscriptions = @($Service.ListSubscriptions('/') | Where-Object { $_ }) }
+    catch {
+        # Express edition
+        if ("$_" -match 'rsOperationNotSupported') { return }
+        throw
+    }
+    foreach ($S in $Subscriptions) {
+        # Descriptions are often the same, a piece of the ID is not
+        $Id = "$($S.SubscriptionID)"
+        $Name = "$($S.Path) (subscription: $($S.Description), $($Id.Substring(0, [Math]::Min(8, $Id.Length))))"
+        try {
+            $Delivery = $S.DeliverySettings
+            $Query = $null
+            if ($S.IsDataDriven) {
+                $Data = Get-DataDriven $Service $Id
+                $Delivery = $Data.Delivery
+                if ("$($Data.Plan.Item.CredentialRetrieval)" -eq 'Store') { $Query = $Data.Plan.Item }
+            }
+            $Share = Get-ShareSetting $Delivery 'USERNAME'
+            if ($Delivery.Extension -eq 'Report Server FileShare' -and -not $Share -and (Get-ShareSetting $Delivery 'DEFAULTCREDENTIALS') -ne 'True') {
+                & $New 'Note' 'subscription' '' $S.Path '' $false "$($S.Path): the account for the file share is not shown, or comes from the query of the subscription"
+            }
+            $Names = @($Share; if ($Query -and (& $IsWindows $Query)) { $Query.UserName }) | Where-Object { $_ } | Sort-Object -Unique
+            # The whole subscription is written back, and the server does not give
+            # out the saved passwords: another account in it could lose its own
+            $All = @($Share; if ($Query) { $Query.UserName }) | Where-Object { $_ } | Sort-Object -Unique
+            $ByHand = @($All).Count -gt 1 -or $Delivery.Extension -notin 'Report Server FileShare', 'Report Server Email', 'NULL'
+            foreach ($N in $Names) { & $New 'SSRS Subscription' $Name $N $S.Path $Id $ByHand }
+        }
+        catch { & $New 'ScanError' 'a Reporting Services subscription' '' $S.Path '' $false "$($S.Path): $($_.Exception.GetBaseException().Message)" }
+    }
+}
+
+# Writes one of them back with the new password, everything else as it was
+function Set-SsrsSaved($Service, $Item, [string]$Password) {
+    if ($Item.State -eq 'by hand') { throw 'this script cannot change it safely: enter the password in the web portal' }
+    if ($Item.Kind -eq 'SSRS DataSource') {
+        if (-not $Item.ItemKey) {
+            $D = $Service.GetDataSourceContents($Item.ItemPath)
+            $D.Password = $Password
+            $Service.SetDataSourceContents($Item.ItemPath, $D)
+            return
+        }
+        $S = @($Service.GetItemDataSources($Item.ItemPath) | Where-Object { $_.Name -eq $Item.ItemKey })
+        if ($S.Count -ne 1) { throw 'data source not found in the report' }
+        $S[0].Item.Password = $Password
+        # Data sources that are not given stay as they are
+        $Service.SetItemDataSources($Item.ItemPath, $S)
+        return
+    }
+    $S = @($Service.ListSubscriptions('/') | Where-Object { "$($_.SubscriptionID)" -eq $Item.ItemKey })
+    if ($S.Count -ne 1) { throw 'subscription not found' }
+    if ($S[0].IsDataDriven) { $Data = Get-DataDriven $Service $Item.ItemKey }
+    else {
+        $Delivery = $Text = $Active = $Status = $Type = $Match = $Values = $null
+        [void]$Service.GetSubscriptionProperties($Item.ItemKey, [ref]$Delivery, [ref]$Text, [ref]$Active, [ref]$Status, [ref]$Type, [ref]$Match, [ref]$Values)
+        $Data = @{ Delivery = $Delivery; Plan = $null; Description = $Text; EventType = $Type; MatchData = $Match; Parameters = $Values }
+    }
+    if (Get-ShareSetting $Data.Delivery 'USERNAME') {
+        $Field = @($Data.Delivery.ParameterValues | Where-Object { $_.Name -eq 'PASSWORD' })
+        if ($Field.Count) { $Field[0].Value = $Password }
+        else {
+            $User = @($Data.Delivery.ParameterValues | Where-Object { $_.Name -eq 'USERNAME' })[0]
+            $Field = [Activator]::CreateInstance($User.GetType())
+            $Field.Name = 'PASSWORD'
+            $Field.Value = $Password
+            $Data.Delivery.ParameterValues = @($Data.Delivery.ParameterValues) + $Field
+        }
+    }
+    # PowerShell would hand over an empty text instead of nothing
+    $Text = foreach ($V in $Data.Description, $Data.EventType, $Data.MatchData) { if ($null -eq $V) { [NullString]::Value } else { $V } }
+    if ($S[0].IsDataDriven) {
+        if ("$($Data.Plan.Item.CredentialRetrieval)" -eq 'Store') { $Data.Plan.Item.Password = $Password }
+        $Service.SetDataDrivenSubscriptionProperties($Item.ItemKey, $Data.Delivery, $Data.Plan, $Text[0], $Text[1], $Text[2], $Data.Parameters)
+    }
+    else { $Service.SetSubscriptionProperties($Item.ItemKey, $Data.Delivery, $Text[0], $Text[1], $Text[2], $Data.Parameters) }
+}
 '@
 $ServerCode = "$LogonRightCode`r`n$SsrsCode"
 
@@ -705,7 +890,8 @@ $UpdateScript = {
     if (@($Item | Where-Object { $_.Kind -eq 'AppPool' }).Count) { Import-Module WebAdministration }
 
     $Updated = @()
-    foreach ($I in $Item) {
+    $Saved = @($Item | Where-Object { $_.Kind -in 'SSRS DataSource', 'SSRS Subscription' })
+    foreach ($I in $Item | Where-Object { $_.Kind -notin 'SSRS DataSource', 'SSRS Subscription' }) {
         try {
             if ($I.Kind -eq 'Service') {
                 $Svc = Get-CimInstance -ClassName Win32_Service -Filter "Name='$($I.Name -replace "'", "\'")'"
@@ -774,6 +960,28 @@ $UpdateScript = {
             New-Result $I $false "password set, but restart failed: $($_.Exception.Message)$Hint"
         }
     }
+
+    # Last: the report server itself must work with the new password by now
+    foreach ($Group in $Saved | Group-Object Instance) {
+        $Web = $null
+        try {
+            $Rs = Get-SsrsInstance | Where-Object { $_.InstanceName -eq $Group.Name } | Select-Object -First 1
+            if (-not $Rs) { throw 'Reporting Services instance not found' }
+            # After a restart it needs a while to answer
+            for ($Try = 1; -not $Web; $Try++) {
+                try { $Web = Connect-ReportServer $Rs; [void]$Web.GetPermissions('/') }
+                catch { $Web = $null; if ($Try -ge 6) { throw }; Start-Sleep -Seconds 10 }
+            }
+        }
+        catch {
+            foreach ($I in $Group.Group) { New-Result $I $false "password not set: $($_.Exception.GetBaseException().Message)" }
+            continue
+        }
+        foreach ($I in $Group.Group) {
+            try { Set-SsrsSaved $Web $I $Plain; New-Result $I $true 'password set' }
+            catch { New-Result $I $false "password not set: $($_.Exception.GetBaseException().Message)" }
+        }
+    }
 }
 
 # Scans all servers in parallel
@@ -798,6 +1006,8 @@ function Find-AccountUsage {
 
     $Usage = @()
     $Unreachable = @()
+    $Notes = @()
+    $ItemPaths = @($Output | Where-Object { $_.ItemPath } | ForEach-Object { $_.ItemPath } | Select-Object -Unique)
     foreach ($S in $Server) {
         $Mine = @($Output | Where-Object { $_.PSComputerName -eq $S })
         $Problems = @($Mine | Where-Object { $_.Kind -eq 'ScanError' } | ForEach-Object { "cannot read $($_.Name): $($_.State)" })
@@ -806,13 +1016,15 @@ function Find-AccountUsage {
             $Problems = @(if ($E) { "$($E.Exception.Message)" } else { 'no result (connection failed)' })
         }
         foreach ($P in $Problems) { $Unreachable += [pscustomobject]@{ Server = $S; Message = $P } }
-        foreach ($U in ($Mine | Where-Object { $_.Kind -notin 'Done', 'ScanError' })) {
+        foreach ($N in $Mine | Where-Object { $_.Kind -eq 'Note' }) { $Notes += [pscustomobject]@{ Server = $S; Message = "$($N.Name) $($N.State)" } }
+        foreach ($U in ($Mine | Where-Object { $_.Kind -notin 'Done', 'ScanError', 'Note' })) {
             $A = $Account | Where-Object { $_.Sid -eq $U.Sid } | Select-Object -First 1
             $Usage += [pscustomobject]@{ User = $A.DomainUser; Sid = $U.Sid; Server = $S; Kind = $U.Kind
-                Name = $U.Name; Path = $U.Path; State = $U.State; CanUpdate = $U.CanUpdate; LogonRight = $U.LogonRight }
+                Name = $U.Name; Path = $U.Path; State = $U.State; CanUpdate = $U.CanUpdate; LogonRight = $U.LogonRight
+                Instance = $U.Instance; ItemPath = $U.ItemPath; ItemKey = $U.ItemKey }
         }
     }
-    return [pscustomobject]@{ Usage = $Usage; Unreachable = $Unreachable }
+    return [pscustomobject]@{ Usage = $Usage; Unreachable = $Unreachable; Notes = $Notes; ItemPaths = $ItemPaths }
 }
 
 # Updates one user's items, one server after the other, so that servers of one
@@ -1109,13 +1321,14 @@ function Send-DebugMail {
 # One console line: server, type, the rest. Always a space between them.
 function Format-UsageLine {
     param([string]$Server, [int]$Width, [string]$Kind, [string]$Text)
-    return "  $($Server.PadRight($Width)) $($Kind.PadRight(14)) $Text"
+    return "  $($Server.PadRight($Width)) $($Kind.PadRight(17)) $Text"
 }
 
 # What -Apply would do with one place; the same rules as $UpdateScript
 function Get-PlannedAction {
     param($Item, [bool]$Restart, [switch]$Grant)
     if (-not $Item.CanUpdate) { return 'no stored password - would not be changed' }
+    if ($Item.State -eq 'by hand') { return 'would NOT be set: the script cannot do it safely, enter the new password in the web portal' }
     $Text = 'would set the password'
     if ($Restart -and $Item.Kind -eq 'Service' -and $Item.State -eq 'Running') { $Text = 'would set the password and restart' }
     if ($Restart -and $Item.Kind -eq 'AppPool' -and $Item.State -eq 'Started') { $Text = 'would set the password and recycle' }
@@ -1288,10 +1501,13 @@ Write-Log "Checking $($ServerList.Count) server(s)..."
 $Watch = [Diagnostics.Stopwatch]::StartNew()
 $Scan = Find-AccountUsage -Server $ServerList -Account $Accounts -Credential $Credential
 Write-Log "Scan took $([int]$Watch.Elapsed.TotalSeconds) s: $(@($Scan.Usage).Count) place(s), $(@($Scan.Unreachable).Count) problem(s)" 'DEBUG'
-$KindAlias = @{ Service = 'svc'; AppPool = 'pool'; Task = 'task'; 'SSRS Execution' = 'ssrs'; 'SSRS FileShare' = 'ssrs'; 'SSRS Database' = 'ssrs' }
+$KindAlias = @{ Service = 'svc'; AppPool = 'pool'; Task = 'task'; 'SSRS Execution' = 'ssrs'; 'SSRS FileShare' = 'ssrs'; 'SSRS Database' = 'ssrs'
+    'SSRS DataSource' = 'report'; 'SSRS Subscription' = 'report' }
+foreach ($P in $Scan.ItemPaths) { Add-MaskName 'report' $P }
 foreach ($U in $Scan.Usage) {
     # The standard instance names say nothing, and SSRS is also in the type
     if ($U.Kind -notlike 'SSRS *' -or $U.Name -notin 'SSRS', 'PBIRS', 'MSSQLSERVER') { Add-MaskName $KindAlias[$U.Kind] $U.Name }
+    if ($U.Kind -eq 'SSRS DataSource' -and $U.ItemKey) { Add-MaskName 'report' $U.ItemKey }
     if ($U.Path) { foreach ($Part in ($U.Path -split '\\')) { Add-MaskName 'folder' $Part } }
     $Result = if ($U.CanUpdate) { 'not changed' } else { 'no stored password - not changed' }
     $U | Add-Member -NotePropertyMembers @{ Result = $Result; Ok = $null } -Force
@@ -1312,6 +1528,9 @@ if ($Scan.Unreachable.Count) {
     Write-Log ''
     foreach ($X in $Scan.Unreachable) { Write-Log "$($X.Server): $($X.Message)" 'WARN' }
 }
+foreach ($N in $Scan.Notes) { Write-Log "$($N.Server): not checked, look there yourself: $($N.Message)" 'WARN' }
+$ByHand = @($Scan.Usage | Where-Object { $_.State -eq 'by hand' })
+if ($ByHand.Count) { Write-Log "$($ByHand.Count) saved Reporting Services account(s) cannot be changed safely by this script (a second saved password in the subscription, or a web service that only answers over http under another name). After the password change, enter the new password in the web portal." 'WARN' }
 $NoRight = @($Scan.Usage | Where-Object { $_.Kind -eq 'Service' -and $_.LogonRight -eq $false })
 if ($NoRight.Count) {
     Write-Log ''
@@ -1329,8 +1548,8 @@ if (-not $Apply) {
         foreach ($U in $Mine) { $U.Result = Get-PlannedAction -Item $U -Restart (-not $NoRestart) -Grant:$GrantLogonAsService }
         $Change = @($Mine | Where-Object { $_.CanUpdate })
         Write-Log ''
-        if (-not $Change.Count) {
-            $Why = if ($Mine.Count) { 'no place with a stored password' } else { 'not found on any server' }
+        if (-not @($Change | Where-Object { $_.State -ne 'by hand' }).Count) {
+            $Why = if ($Change.Count) { 'no place that this script can update' } elseif ($Mine.Count) { 'no place with a stored password' } else { 'not found on any server' }
             Write-Log "$($A.DomainUser): password NOT changed ($Why)"
             continue
         }
@@ -1346,7 +1565,7 @@ if (-not $Apply) {
         }
         foreach ($U in $Change) { Write-Log (Format-UsageLine -Server $U.Server -Width $Width -Kind $U.Kind -Text "$($U.Path)$($U.Name) - $($U.Result)") }
         $Resets++
-        $Places += $Change.Count
+        $Places += @($Change | Where-Object { $_.State -ne 'by hand' }).Count
     }
     Write-Log ''
     Write-Log "With -Apply: $Resets user(s) and $Places place(s) would be changed."
@@ -1362,7 +1581,7 @@ if ($Scan.Unreachable.Count -and -not $IgnoreUnreachable) {
     Complete-Run 3
 }
 $Updatable = @($Scan.Usage | Where-Object { $_.CanUpdate })
-$Todo = @($Accounts | Where-Object { $Sid = $_.Sid; @($Updatable | Where-Object { $_.Sid -eq $Sid }).Count })
+$Todo = @($Accounts | Where-Object { $Sid = $_.Sid; @($Updatable | Where-Object { $_.Sid -eq $Sid -and $_.State -ne 'by hand' }).Count })
 if (-not $Todo.Count) {
     Write-Log 'Nothing to change.'
     if ($Scan.Unreachable.Count) { Complete-Run 3 }

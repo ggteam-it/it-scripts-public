@@ -81,15 +81,32 @@ found and updated too, through its WMI provider:
 | SSRS Execution | the execution account (unattended reports) |
 | SSRS Database | the account for the report server database, when it is a Windows account |
 | SSRS FileShare | the file share account for subscriptions |
+| SSRS DataSource | a Windows account saved in a shared data source or inside a report |
+| SSRS Subscription | an account saved in a subscription, for its file share or its query |
 
-The last three need no restart by this script. In a scale-out, list **every
-node** in `-Servers`. Accounts saved inside data sources and subscriptions are
-not found: change those in the web portal
-([Get-DomainAccountUsage](../Get-DomainAccountUsage/) lists them). If Reporting Services is installed
-but cannot be read, `-Apply` stops before the first change.
+Only the service is restarted by this script. In a scale-out, list **every
+node** in `-Servers`. If Reporting Services is installed but cannot be read,
+`-Apply` stops before the first change.
 
-**Not yet tried on a real report server:** start with one test server, then open
-a report and check the connection in Report Server Configuration Manager.
+The last two are read and changed through the web service of the report server,
+on the server itself, after everything else:
+
+- The account that runs the script needs the Content Manager and System
+  Administrator roles in Reporting Services (local administrators have them by
+  default). Items that its roles do not show are missing **without a warning**.
+- Only the password is changed. The server then shows the account that ran the
+  script as the one who modified the item.
+- Some are left for you (State "by hand", a failure in the summary): enter the new password
+  in the web portal. These are subscriptions that also hold the password of
+  another account, which would be lost, and all of them when the web service
+  answers only over `http` under another name than localhost.
+- Saved database logins (such as SQL logins) are not touched.
+- Data sources of Power BI reports are not read. Each such report gives a
+  warning, but does not stop `-Apply`.
+
+**Not yet tried on a real report server:** start with one test server and one
+test account. Then open a report that uses it, run a subscription, and check the
+connection in Report Server Configuration Manager.
 
 ## Report and debug bundle
 
@@ -176,7 +193,6 @@ which makes a new password. A server that was skipped with
 ## Not covered
 
 Local accounts, gMSA, IIS "Connect as" credentials, SQL Server internals,
-accounts saved in Reporting Services data sources and subscriptions,
-cluster resources, COM+, mapped drives, stored credentials.
+data sources of Power BI reports, cluster resources, COM+, mapped drives, stored credentials.
 
 `Test-Functions.ps1` checks the parts that need no server.

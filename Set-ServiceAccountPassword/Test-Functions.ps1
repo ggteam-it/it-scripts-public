@@ -134,7 +134,55 @@ foreach ($N in 'NOSUCHDOMAIN\other', '.\svc_web', "$env:COMPUTERNAME\svc_web", '
 }
 
 # --- Reporting Services (WMI and its methods are replaced here) ---
-$Fake = @{ Service = 'SQLServerReportingServices'; Broken = $false; LogonType = 0; Result = 0; Calls = @() }
+# A real class for the web service, because of the out parameters. Like the real
+# one it never gives out a password.
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Linq;
+public class RsDef { public string CredentialRetrieval = "Store"; public bool WindowsCredentials = true; public string UserName; public string Password; public string ConnectString = "db"; }
+public class RsSource { public string Name; public object Item; }
+public class RsItem { public string Path; public string TypeName; }
+public class RsSetting { }
+public class RsValue : RsSetting { public string Name; public string Value; }
+public class RsField : RsSetting { public string ParameterName; public string FieldAlias; }
+public class RsDelivery { public string Extension = "Report Server FileShare"; public RsSetting[] ParameterValues; }
+public class RsPlan { public object Item; }
+public class RsActive { }
+public class RsSub { public string SubscriptionID; public string Path = "/HR/R1"; public string Description = "share"; public bool IsDataDriven; public RsDelivery DeliverySettings; }
+public class RsWeb {
+    public string User; public string Url; public int Timeout; public bool Full; public bool NoRights; public string Fail = "";
+    public List<string> Log = new List<string>();
+    RsValue V(string n, string v) { return new RsValue { Name = n, Value = v }; }
+    RsDelivery Share(string user) { return new RsDelivery { ParameterValues = new RsSetting[] { V("PATH", @"\\f\s"), V("USERNAME", user) } }; }
+    string Show(RsDelivery d) { return d.Extension + "[" + string.Join(",", d.ParameterValues.Select(p => p is RsValue ? ((RsValue)p).Name + "=" + ((RsValue)p).Value : "field")) + "]"; }
+    string N(string s) { return s == null ? "null" : s; }
+    public string[] GetPermissions(string p) { return NoRights ? new string[0] : new[] { "Read" }; }
+    public RsItem[] ListChildren(string p, bool all) {
+        if (!Full) return new RsItem[0];
+        return new[] { new RsItem { Path = "/Shared", TypeName = "DataSource" }, new RsItem { Path = "/Sql", TypeName = "DataSource" }, new RsItem { Path = "/HR/R1", TypeName = "Report" }, new RsItem { Path = "/HR/Pbi", TypeName = "PowerBIReport" } };
+    }
+    public RsDef GetDataSourceContents(string p) { if (p == "/Sql") return new RsDef { UserName = "app", WindowsCredentials = false }; return new RsDef { UserName = User }; }
+    public void SetDataSourceContents(string p, RsDef d) { if (Fail == "ds") throw new Exception("refused " + d.Password); Log.Add("ds " + p + " " + d.UserName + " " + d.ConnectString + " " + d.Password); }
+    public RsSource[] GetItemDataSources(string p) { return new[] { new RsSource { Name = "Own", Item = new RsDef { UserName = User } }, new RsSource { Name = "Other", Item = new RsDef { UserName = "app", WindowsCredentials = false } } }; }
+    public void SetItemDataSources(string p, RsSource[] s) { Log.Add("item " + p + " " + string.Join(",", s.Select(x => x.Name + "=" + ((RsDef)x.Item).Password))); }
+    public RsSub[] ListSubscriptions(string p) {
+        if (!Full) return null;
+        return new[] { new RsSub { SubscriptionID = "aaaaaaaa-1", DeliverySettings = Share(User) }, new RsSub { SubscriptionID = "bbbbbbbb-2", DeliverySettings = Share(User) },
+            new RsSub { SubscriptionID = "cccccccc-3", IsDataDriven = true }, new RsSub { SubscriptionID = "dddddddd-4", IsDataDriven = true },
+            new RsSub { SubscriptionID = "eeeeeeee-5", DeliverySettings = new RsDelivery { Extension = "Report Server Email", ParameterValues = new RsSetting[0] } } };
+    }
+    public string GetSubscriptionProperties(string id, out RsDelivery d, out string text, out RsActive active, out string status, out string type, out string match, out RsValue[] values) {
+        d = Share(User); text = "share"; active = new RsActive(); status = "ok"; type = "SnapshotUpdated"; match = null; values = new[] { V("Year", "2026") }; return "owner";
+    }
+    public void SetSubscriptionProperties(string id, RsDelivery d, string text, string type, string match, RsValue[] values) { Log.Add("sub " + id + " " + Show(d) + " " + text + " " + type + " " + N(match) + " " + values.Length); }
+    public string GetDataDrivenSubscriptionProperties(string id, out RsDelivery d, out RsPlan plan, out string text, out RsActive active, out string status, out string type, out string match, out RsSetting[] values) {
+        // 3: query and share of the same account; 4: the query has a login of its own
+        d = Share(User); plan = new RsPlan { Item = id[0] == 'c' ? new RsDef { UserName = User } : new RsDef { UserName = "app", WindowsCredentials = false } };
+        text = "share"; active = null; status = ""; type = "TimedSubscription"; match = "<x/>"; values = null; return "owner";
+    }
+    public void SetDataDrivenSubscriptionProperties(string id, RsDelivery d, RsPlan plan, string text, string type, string match, RsSetting[] values) { Log.Add("driven " + id + " " + Show(d) + " " + ((RsDef)plan.Item).Password + " " + type + " " + match + " " + (values == null)); }
+}
+'@
+$Fake = @{ Reserved = 'http://+:80'; Web = (New-Object RsWeb -Property @{ User = $Me.Name }); Uri = ''; Connects = 0; Down = 0; Service = 'SQLServerReportingServices'; Broken = $false; LogonType = 0; Result = 0; Calls = @() }
 function Invoke-Ssrs([scriptblock]$Action) {
     function Get-Service { param($Name) if (-not $Name) { [pscustomobject]@{ Name = $Fake.Service } } }
     function Get-ScheduledTask { }
@@ -144,12 +192,19 @@ function Invoke-Ssrs([scriptblock]$Action) {
         if ($Fake.Broken) { throw 'Invalid namespace' }
         if ($Namespace -like '*\Admin') {
             return [pscustomobject]@{ InstanceName = 'SSRS'; UnattendedExecutionAccount = $Me.Name; FileShareAccount = $Me.Name; DatabaseLogonType = $Fake.LogonType
-                DatabaseLogonAccount = $Me.Name; DatabaseServerName = 'SQL01'; DatabaseName = 'ReportServer' }
+                DatabaseLogonAccount = $Me.Name; DatabaseServerName = 'SQL01'; DatabaseName = 'ReportServer'
+                VirtualDirectoryReportServer = 'ReportServer'; SecureConnectionLevel = 0 }
         }
         if ($Namespace -like '*\RS_SSRS') { return [pscustomobject]@{ Name = 'V14' }, [pscustomobject]@{ Name = 'V15' } }
         [pscustomobject]@{ Name = 'RS_SSRS' }
     }
-    function Invoke-CimMethod { param($InputObject, $MethodName, $Arguments) $Fake.Calls += @{ Method = $MethodName; Values = $Arguments }; [pscustomobject]@{ HRESULT = $Fake.Result; ExtendedErrors = @("bad $($Arguments.Password)") } }
+    function New-WebServiceProxy { param($Uri, [switch]$UseDefaultCredential) $Fake.Uri = $Uri; $Fake.Connects++; if ($Fake.Down -gt 0) { $Fake.Down--; throw 'starting' }; $Fake.Web }
+    function Start-Sleep { param($Seconds) }
+    function Invoke-CimMethod {
+        param($InputObject, $MethodName, $Arguments)
+        if ($MethodName -eq 'ListReservedUrls') { return [pscustomobject]@{ Application = 'ReportServerWebApp', 'ReportServerWebService'; UrlString = 'http://+:81', $Fake.Reserved } }
+        $Fake.Calls += @{ Method = $MethodName; Values = $Arguments }; [pscustomobject]@{ HRESULT = $Fake.Result; ExtendedErrors = @("bad $($Arguments.Password)") }
+    }
     & $Action
 }
 $ScanSsrs = { & $ScanScript -Sid $Me.User.Value -SidFunction ${function:Get-AccountSid}.ToString() -AccountName 'x' -RightCode $ServerCode | Where-Object { $_.Kind -ne 'Done' } }
@@ -170,6 +225,34 @@ $Fake.Result = $null
 Assert 'SSRS: no result code is a failure' (@(Invoke-Ssrs $Update | Where-Object { -not $_.Ok }).Count -eq 3)
 $Fake.LogonType = 2
 Assert 'SSRS: database through the service account is not touched' (@(Invoke-Ssrs $ScanSsrs | Where-Object { $_.Kind -eq 'SSRS Database' }).Count -eq 0)
+# accounts saved in data sources and subscriptions
+$Fake.Web.Full = $true
+$Items = @(Invoke-Ssrs $ScanSsrs)
+$Saved = @($Items | Where-Object { $_.Kind -in 'SSRS DataSource', 'SSRS Subscription' })
+Assert 'SSRS: saved accounts are found, without database logins and mail' ((@($Saved | ForEach-Object { $_.Name }) -join '|') -eq '/Shared|/HR/R1 (Own)|/HR/R1 (subscription: share, aaaaaaaa)|/HR/R1 (subscription: share, bbbbbbbb)|/HR/R1 (subscription: share, cccccccc)|/HR/R1 (subscription: share, dddddddd)')
+Assert 'SSRS: a subscription with a second saved password is left to the user' ((@($Saved | Where-Object { $_.State -eq 'by hand' } | ForEach-Object { $_.ItemKey }) -join '|') -eq 'dddddddd-4' -and (Get-PlannedAction $Saved[-1] $true) -like 'would NOT be set*')
+Assert 'SSRS: a Power BI report is a note and does not stop -Apply' (@($Items | Where-Object { $_.Kind -eq 'Note' -and $_.State -like '/HR/Pbi*' }).Count -eq 1 -and -not @($Items | Where-Object { $_.Kind -eq 'ScanError' }).Count)
+Assert 'SSRS: the web service is asked on the server itself' ($Fake.Uri -eq 'http://localhost:80/ReportServer/ReportService2010.asmx?wsdl')
+$Fake.Reserved = 'http://reports.contoso.invalid:80'
+Assert 'SSRS: no password over http to another name' (@(Invoke-Ssrs $ScanSsrs | Where-Object { $_.ItemPath -and $_.Kind -ne 'Note' -and $_.State -ne 'by hand' }).Count -eq 0)
+$Fake.Reserved = 'http://+:80'
+$UpdateSaved = { & $UpdateScript -Item $Saved -UserName $Me.Name -Password $Secure -Restart $true -Grant $false -RightCode $ServerCode }
+$Fake.Down = 2; $Fake.Connects = 0
+$Results = @(Invoke-Ssrs $UpdateSaved)
+Assert 'SSRS: a web service that is still starting is asked again' ($Fake.Connects -eq 3)
+Assert 'SSRS: all saved accounts updated, except the one left to the user' ((@($Results | Where-Object { -not $_.Ok } | ForEach-Object { $_.Name }) -join '|') -eq '/HR/R1 (subscription: share, dddddddd)' -and $Results.Count -eq 6)
+$Log = $Fake.Web.Log
+Assert 'SSRS: shared data source keeps account and connection' ($Log[0] -ceq "ds /Shared $($Me.Name) db $Text")
+Assert 'SSRS: only the changed data source of a report is sent' ($Log[1] -ceq "item /HR/R1 Own=$Text")
+Assert 'SSRS: subscription keeps its settings, nothing stays nothing' ($Log[2] -ceq "sub aaaaaaaa-1 Report Server FileShare[PATH=\\f\s,USERNAME=$($Me.Name),PASSWORD=$Text] share SnapshotUpdated null 1")
+Assert 'SSRS: data-driven subscription gets it for share and query' ($Log[4] -ceq "driven cccccccc-3 Report Server FileShare[PATH=\\f\s,USERNAME=$($Me.Name),PASSWORD=$Text] $Text TimedSubscription <x/> True" -and $Log.Count -eq 5)
+$Fake.Web.Fail = 'ds'
+Assert 'SSRS: a refused change is a failure without the password in it' (@(Invoke-Ssrs $UpdateSaved | Where-Object { -not $_.Ok -and $_.Name -eq '/Shared' -and $_.Message -eq 'password not set: refused ***' }).Count -eq 1)
+$Fake.Down = 99
+Assert 'SSRS: no web service: every saved account is a failure' (@(Invoke-Ssrs $UpdateSaved | Where-Object { -not $_.Ok }).Count -eq 6)
+Assert 'SSRS: no web service in the scan is a scan error (stops -Apply)' (@(Invoke-Ssrs $ScanSsrs | Where-Object { $_.Kind -eq 'ScanError' }).Count -eq 1)
+$Fake.Down = 0; $Fake.Web.NoRights = $true
+Assert 'SSRS: no rights is a scan error' (@(Invoke-Ssrs $ScanSsrs | Where-Object { $_.Kind -eq 'ScanError' -and $_.State -like 'no rights*' }).Count -eq 1)
 $Fake.Broken = $true
 Assert 'SSRS: unreadable WMI is a scan error (stops -Apply)' ((@(Invoke-Ssrs $ScanSsrs | ForEach-Object { $_.Kind }) -join '|') -eq 'ScanError')
 $Fake.Service = 'Other'

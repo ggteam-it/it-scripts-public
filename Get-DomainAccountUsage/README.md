@@ -38,15 +38,10 @@ PowerShell remoting (WinRM), and you need local admin rights there
 | SSRS Subscription | Reporting Services: an account saved in a subscription, for its file share or its query |
 
 The service account of Reporting Services (or Power BI Report Server) is listed
-as Service. Set-ServiceAccountPassword changes the passwords of the service,
-execution, database and file share accounts.
+as Service. Set-ServiceAccountPassword changes the passwords of all of them,
+except for a few subscriptions that it names.
 
-**It does not change the ones in data sources and subscriptions.** After a
-password change, enter the new password yourself in the web portal: **Manage >
-Data sources** of the report or the shared data source, and **Manage >
-Subscriptions** of the report.
-
-These two are read through the web service of the report server, on the server
+Data sources and subscriptions are read through the web service of the report server, on the server
 itself:
 
 - The account that runs the script needs the Content Manager and System
