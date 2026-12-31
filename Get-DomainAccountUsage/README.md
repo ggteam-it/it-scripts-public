@@ -34,9 +34,29 @@ PowerShell remoting (WinRM), and you need local admin rights there
 | SSRS Execution | Reporting Services: the execution account |
 | SSRS Database | Reporting Services: the Windows account for its database |
 | SSRS FileShare | Reporting Services: the file share account (not in every version) |
+| SSRS DataSource | Reporting Services: a Windows account saved in a shared data source or inside a report |
+| SSRS Subscription | Reporting Services: an account saved in a subscription, for its file share or its query |
 
 The service account of Reporting Services (or Power BI Report Server) is listed
-as Service. Set-ServiceAccountPassword changes the passwords of all four.
+as Service. Set-ServiceAccountPassword changes the passwords of the service,
+execution, database and file share accounts.
+
+**It does not change the ones in data sources and subscriptions.** After a
+password change, enter the new password yourself in the web portal: **Manage >
+Data sources** of the report or the shared data source, and **Manage >
+Subscriptions** of the report.
+
+These two are read through the web service of the report server, on the server
+itself:
+
+- The account that runs the script needs the Content Manager and System
+  Administrator roles in Reporting Services (local administrators have them by
+  default). Items that its roles do not show are missing **without a warning**.
+- A saved database login (such as an SQL login) is not a domain account and is
+  left out.
+- Power BI reports (Power BI Report Server) are not read; they are reported as a
+  problem.
+- Not yet tried on a real report server.
 
 Local and built-in accounts are left out, and so are tasks without a stored
 password (such as OneDrive's): a password change does not affect them.
@@ -48,8 +68,7 @@ IIS is read from `applicationHost.config`, so the WebAdministration module is no
 needed. A server with an IIS shared configuration is reported as a problem.
 
 **Not covered:** `web.config` files and connection strings, SQL Server
-credentials and jobs, accounts saved in Reporting Services data sources and
-subscriptions, stored credentials, mapped drives, automatic logon,
+credentials and jobs, stored credentials, mapped drives, automatic logon,
 cluster resources.
 
 ## Output

@@ -91,7 +91,8 @@ try {
         if ($ClassName -eq 'Win32_Service') { return [pscustomobject]@{ Name = $Rs.Service; State = 'Running'; StartName = $User } }
         if ($Rs.Broken) { throw 'Invalid namespace' }
         if ($Namespace -like '*\Admin') {
-            return [pscustomobject]@{ InstanceName = 'SSRS'; UnattendedExecutionAccount = $User; DatabaseLogonType = $Rs.LogonType; DatabaseLogonAccount = $User }
+            return [pscustomobject]@{ InstanceName = 'SSRS'; UnattendedExecutionAccount = $User; DatabaseLogonType = $Rs.LogonType; DatabaseLogonAccount = $User
+                VirtualDirectoryReportServer = 'ReportServer'; SecureConnectionLevel = [int]$Rs.SecureLevel }
         }
         if ($Namespace -like '*\RS_SSRS') { return [pscustomobject]@{ Name = 'v15' }, [pscustomobject]@{ Name = 'v16' } }
         [pscustomobject]@{ Name = 'RS_SSRS' }
@@ -104,7 +105,79 @@ try {
     Assert 'SSRS: unreadable WMI is a problem' ((Get-Ssrs) -eq 'Service|Problem')
     $Rs.Service = 'Other'
     Assert 'SSRS: without its service nothing is read' ((Get-Ssrs) -eq 'Service')
-    Remove-Item Function:\Get-CimInstance
+
+    # Its data sources and subscriptions. A real class, because of the out parameters.
+    Add-Type -TypeDefinition @'
+using System;
+public class FakeDef { public string CredentialRetrieval = "Store"; public bool WindowsCredentials = true; public string UserName; public bool Enabled = true; }
+public class FakeRef { public string Reference = "/Shared"; }
+public class FakeSource { public string Name; public object Item; }
+public class FakeItem { public string Path; public string TypeName; }
+public class FakeValue { public string Name; public string Value; }
+public class FakeField { public string ParameterName; public string FieldAlias; }
+public class FakeDelivery { public string Extension = "Report Server FileShare"; public object[] ParameterValues; }
+public class FakeState { public bool DisabledByUser; }
+public class FakePlan { public object Item; }
+public class FakeSub { public string SubscriptionID; public string Path = "/R1"; public string Description; public bool IsDataDriven; public FakeDelivery DeliverySettings; }
+public class FakeReportServer {
+    public string User; public string Url; public int Timeout; public bool NoRights; public bool Express;
+    FakeDelivery Share(string name, string value) { return new FakeDelivery { ParameterValues = new object[] { new FakeValue { Name = name, Value = value } } }; }
+    public string[] GetPermissions(string path) { return NoRights ? new string[0] : new[] { "Read" }; }
+    public FakeItem[] ListChildren(string path, bool recursive) {
+        return new[] { new FakeItem { Path = "/Shared", TypeName = "DataSource" }, new FakeItem { Path = "/Sql", TypeName = "DataSource" }, new FakeItem { Path = "/Off", TypeName = "DataSource" },
+            new FakeItem { Path = "/R1", TypeName = "Report" }, new FakeItem { Path = "/Bad", TypeName = "Report" }, new FakeItem { Path = "/Bad2", TypeName = "Report" }, new FakeItem { Path = "/F", TypeName = "Folder" } };
+    }
+    public FakeDef GetDataSourceContents(string path) {
+        if (path == "/Sql") return new FakeDef { UserName = "sa_app", WindowsCredentials = false };
+        return new FakeDef { UserName = User, Enabled = path != "/Off" };
+    }
+    public FakeSource[] GetItemDataSources(string path) {
+        if (path != "/R1") throw new Exception("broken item");
+        return new[] { new FakeSource { Name = "Own", Item = new FakeDef { UserName = User } }, new FakeSource { Name = "Ref", Item = new FakeRef() },
+            new FakeSource { Name = "Integrated", Item = new FakeDef { UserName = User, CredentialRetrieval = "Integrated" } } };
+    }
+    public FakeSub[] ListSubscriptions(string path) {
+        if (Express) throw new Exception("not supported in this edition (rsOperationNotSupported)");
+        return new[] { new FakeSub { Description = "share", DeliverySettings = Share("USERNAME", User) },
+            new FakeSub { Description = "default", DeliverySettings = Share("DEFAULTCREDENTIALS", "True") },
+            new FakeSub { Description = "mail", DeliverySettings = new FakeDelivery { Extension = "Report Server Email" } },
+            new FakeSub { Description = "driven", IsDataDriven = true, SubscriptionID = "1" } };
+    }
+    public string GetDataDrivenSubscriptionProperties(string id, out FakeDelivery delivery, out FakePlan plan, out string text, out FakeState active, out string status, out string type, out string match, out FakeValue[] values) {
+        delivery = new FakeDelivery { ParameterValues = new object[] { new FakeField { ParameterName = "USERNAME", FieldAlias = "u" } } };
+        plan = new FakePlan { Item = new FakeDef { UserName = User } };
+        text = status = type = match = ""; active = new FakeState(); values = null;
+        return "owner";
+    }
+}
+'@
+    $Rs.Service = 'SQLServerReportingServices'
+    $Rs.Broken = $false
+    $Web = New-Object FakeReportServer -Property @{ User = $User }
+    $Asked = New-Object Collections.ArrayList
+    $Reserved = @{ Application = 'ReportServerWebApp', 'ReportServerWebService', 'ReportServerWebService'; UrlString = 'http://+:81', 'https://srv.contoso.com:443', 'http://+:80' }
+    function Invoke-CimMethod { param($InputObject, $MethodName) [pscustomobject]$Reserved }
+    function New-WebServiceProxy { param($Uri, [switch]$UseDefaultCredential) [void]$Asked.Add($Uri); if ($Uri -like 'http:*' -and $Rs.NoHttp) { throw 'refused' }; $Web }
+    function Get-SavedAccount { @(& $Scan $Temp | Where-Object { $_.Kind -in 'SSRS DataSource', 'SSRS Subscription' -or ($_.Kind -eq 'Problem' -and $_.Item -like '*Reporting*') }) }
+    $Rows = @(Get-SavedAccount)
+    $Found = @($Rows | Where-Object { $_.Kind -ne 'Problem' } | ForEach-Object { "$($_.Kind):$($_.Item)" }) -join '|'
+    Assert 'SSRS: saved accounts, without references, SQL logins and integrated ones' ($Found -eq 'SSRS DataSource:/Shared|SSRS DataSource:/Off|SSRS DataSource:/R1 (Own)|SSRS Subscription:/R1 (subscription: share)|SSRS Subscription:/R1 (subscription: driven) (query)')
+    Assert 'SSRS: a disabled data source says so' ((@($Rows | Where-Object { $_.State -eq 'Disabled' } | ForEach-Object { $_.Item }) -join '|') -eq '/Off')
+    Assert 'SSRS: unreadable items are one problem with a count' (@($Rows | Where-Object { $_.Item -eq '2 of the Reporting Services data sources' -and $_.Note -eq '/Bad: broken item' }).Count -eq 1)
+    Assert 'SSRS: an account from a query is a problem' (@($Rows | Where-Object { $_.Item -eq '1 of the Reporting Services subscriptions' }).Count -eq 1)
+    Assert 'SSRS: http on this computer is asked first' (($Asked -join '|') -eq 'http://localhost:80/ReportServer/ReportService2010.asmx?wsdl')
+    $Asked.Clear(); $Rs.NoHttp = $true
+    [void](Get-SavedAccount)
+    Assert 'SSRS: the next URL is tried' ($Asked.Count -eq 2 -and $Asked[1] -like 'https://srv.contoso.com:443/ReportServer/*')
+    $Asked.Clear(); $Rs.SecureLevel = 1; $Reserved.UrlString = 'http://+:81', 'https://+:443', 'http://+:80'
+    [void](Get-SavedAccount)
+    Assert 'SSRS: https only when it is required, localhost certificate accepted' (($Asked -join '|') -eq 'https://localhost:443/ReportServer/ReportService2010.asmx?wsdl' -and ('LocalhostCertificate' -as [type]))
+    [Net.ServicePointManager]::ServerCertificateValidationCallback = $null
+    $Web.Express = $true
+    Assert 'SSRS: an edition without subscriptions is no problem' (-not @(Get-SavedAccount | Where-Object { $_.Item -like '*subscriptions' }).Count)
+    $Web.NoRights = $true
+    Assert 'SSRS: no rights is a problem' (@(Get-SavedAccount | Where-Object { $_.Kind -eq 'Problem' -and $_.Note -like 'no rights*' }).Count -eq 1)
+    Remove-Item Function:\Get-CimInstance, Function:\Invoke-CimMethod, Function:\New-WebServiceProxy
     $env:COMPUTERNAME = $RealName
 
     # Whole run with a stand-in for the servers, in its own process

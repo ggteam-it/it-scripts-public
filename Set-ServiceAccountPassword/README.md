@@ -84,7 +84,8 @@ found and updated too, through its WMI provider:
 
 The last three need no restart by this script. In a scale-out, list **every
 node** in `-Servers`. Accounts saved inside data sources and subscriptions are
-not found: change those in the web portal. If Reporting Services is installed
+not found: change those in the web portal
+([Get-DomainAccountUsage](../Get-DomainAccountUsage/) lists them). If Reporting Services is installed
 but cannot be read, `-Apply` stops before the first change.
 
 **Not yet tried on a real report server:** start with one test server, then open

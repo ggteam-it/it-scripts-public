@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Get-DomainAccountUsage.ps1 1.3.0 - finds every domain account that is used
+    Get-DomainAccountUsage.ps1 1.4.0 - finds every domain account that is used
     on the servers of an AD OU (services, IIS, scheduled tasks, COM+, Reporting
     Services) and shows when its password was last changed. READ ONLY: IT CHANGES NOTHING.
 
@@ -21,6 +21,15 @@
                      Server (its service account is listed as Service)
       SSRS Database  Windows account it signs in to its database with
       SSRS FileShare file share account for subscriptions
+      SSRS DataSource
+                     Windows account saved in a data source: a shared one, or one
+                     inside a report
+      SSRS Subscription
+                     account saved in a subscription: for its file share, or for
+                     the query of a data-driven one
+    For the last two the account that runs the script needs the Content Manager
+    and System Administrator roles in Reporting Services (local admins have them
+    by default). What its roles do not show is missing without a warning.
 
     Built-in and local accounts are left out, and so are tasks without a stored
     password: a password change does not affect them. An account name that the
@@ -188,6 +197,7 @@ $Scan = {
     param([string]$IisConfig)
     $ErrorActionPreference = 'Stop'
     $Cache = @{}
+    $Unread = @{}
     function New-Row($Kind, $Item, $State, $Account, $Sid, $Note) {
         [pscustomobject]@{ Kind = $Kind; Item = "$Item"; State = "$State"; Account = "$Account"; Sid = "$Sid"; Note = "$Note" }
     }
@@ -216,6 +226,99 @@ $Scan = {
     function Add-Place($Kind, $Item, $State, $Name, $Note) {
         $Who = Resolve-Name "$Name"
         if ($Who) { New-Row $Kind $Item $State $Who.Account $Who.Sid $Note }
+    }
+
+    # Reporting Services: accounts saved in its data sources and subscriptions
+    function Add-Unread($Part, $Path, $Message) {
+        if (-not $Unread.ContainsKey($Part)) { $Unread[$Part] = @{ Count = 0; Path = $Path; Message = $Message } }
+        $Unread[$Part].Count++
+    }
+    # $Definition can also be a reference to a shared data source, which is listed itself
+    function Add-DataSource($Kind, $Item, $Definition) {
+        if ("$($Definition.CredentialRetrieval)" -ne 'Store') { return }
+        # Without WindowsCredentials it is a login of the database
+        if (-not $Definition.WindowsCredentials -and "$($Definition.UserName)" -notlike '*\*') { return }
+        if (-not $Definition.UserName) { Add-Unread 'data sources' $Item 'the saved account is not shown'; return }
+        Add-Place $Kind $Item $(if ($Definition.Enabled -eq $false) { 'Disabled' }) $Definition.UserName ''
+    }
+    function Add-FileShare($Item, $Delivery) {
+        if ($Delivery.Extension -ne 'Report Server FileShare') { return }
+        $Value = @{}
+        foreach ($P in $Delivery.ParameterValues) { if ($P.Name) { $Value[$P.Name] = "$($P.Value)" } }
+        if ($Value['USERNAME']) { Add-Place 'SSRS Subscription' $Item '' $Value['USERNAME'] '' }
+        # Otherwise it uses the file share account of the server
+        elseif ($Value['DEFAULTCREDENTIALS'] -ne 'True') { Add-Unread 'subscriptions' $Item 'the account for the file share is not shown, or comes from its query' }
+    }
+    function Connect-ReportServer($Setting) {
+        $Reserved = Invoke-CimMethod -InputObject $Setting -MethodName ListReservedUrls
+        $Urls = @(for ($i = 0; $i -lt @($Reserved.Application).Count; $i++) {
+                if (@($Reserved.Application)[$i] -eq 'ReportServerWebService') { @($Reserved.UrlString)[$i] -replace '://[+*]', '://localhost' }
+            })
+        if ([int]$Setting.SecureConnectionLevel -gt 0) { $Urls = @($Urls | Where-Object { $_ -like 'https:*' }) }
+        # http: first, it needs no certificate
+        $Urls = @($Urls | Sort-Object { $_ -like 'https:*' }, { $_ -notlike '*://localhost*' } | Select-Object -Unique)
+        if (-not $Urls.Count) { throw 'no URL of the web service found' }
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $Message = ''
+        foreach ($Url in $Urls) {
+            $Url = "$($Url.TrimEnd('/'))/$($Setting.VirtualDirectoryReportServer)/ReportService2010.asmx"
+            # The certificate is not made out to localhost
+            if ($Url -like 'https://localhost*') {
+                if (-not ('LocalhostCertificate' -as [type])) {
+                    Add-Type -TypeDefinition @'
+public static class LocalhostCertificate {
+    public static void Accept() {
+        System.Net.ServicePointManager.ServerCertificateValidationCallback = (sender, cert, chain, errors) => {
+            var request = sender as System.Net.HttpWebRequest;
+            return errors == System.Net.Security.SslPolicyErrors.None || (request != null && request.RequestUri.IsLoopback);
+        };
+    }
+}
+'@
+                }
+                [LocalhostCertificate]::Accept()
+            }
+            try {
+                $Service = New-WebServiceProxy -Uri "${Url}?wsdl" -UseDefaultCredential
+                $Service.Url = $Url
+                $Service.Timeout = 600000
+                return $Service
+            }
+            catch { if (-not $Message) { $Message = $_.Exception.GetBaseException().Message } }
+        }
+        throw $Message
+    }
+    function Read-ReportServer($Service) {
+        if (-not @($Service.GetPermissions('/')).Count) { throw 'no rights on the report folders' }
+        foreach ($I in $Service.ListChildren('/', $true)) {
+            try {
+                if ($I.TypeName -eq 'DataSource') { Add-DataSource 'SSRS DataSource' $I.Path $Service.GetDataSourceContents($I.Path) }
+                elseif ($I.TypeName -eq 'Report') {
+                    foreach ($D in $Service.GetItemDataSources($I.Path)) { Add-DataSource 'SSRS DataSource' "$($I.Path) ($($D.Name))" $D.Item }
+                }
+                elseif ($I.TypeName -eq 'PowerBIReport') { Add-Unread 'Power BI reports' $I.Path 'this script does not read their data sources' }
+            }
+            catch { Add-Unread 'data sources' $I.Path $_.Exception.GetBaseException().Message }
+        }
+        try { $Subscriptions = @($Service.ListSubscriptions('/')) }
+        catch {
+            # Express edition
+            if ("$_" -match 'rsOperationNotSupported') { return }
+            throw
+        }
+        foreach ($S in $Subscriptions | Where-Object { $_ }) {
+            $Item = "$($S.Path) (subscription: $($S.Description))"
+            try {
+                $Delivery = $S.DeliverySettings
+                if ($S.IsDataDriven) {
+                    $Delivery = $Plan = $Text = $Active = $Status = $Type = $Match = $Values = $null
+                    [void]$Service.GetDataDrivenSubscriptionProperties($S.SubscriptionID, [ref]$Delivery, [ref]$Plan, [ref]$Text, [ref]$Active, [ref]$Status, [ref]$Type, [ref]$Match, [ref]$Values)
+                    Add-DataSource 'SSRS Subscription' "$Item (query)" $Plan.Item
+                }
+                Add-FileShare $Item $Delivery
+            }
+            catch { Add-Unread 'subscriptions' $Item $_.Exception.GetBaseException().Message }
+        }
     }
 
     try {
@@ -304,12 +407,19 @@ $Scan = {
                         if ("$($R.DatabaseLogonType)" -eq '0') { Add-Place 'SSRS Database' $R.InstanceName '' $R.DatabaseLogonAccount '' }
                         # Not in every version
                         Add-Place 'SSRS FileShare' $R.InstanceName '' $R.FileShareAccount ''
+                        try { Read-ReportServer (Connect-ReportServer $R) }
+                        catch { New-Row 'Problem' 'Reporting Services data sources and subscriptions' '' '' '' $_.Exception.GetBaseException().Message }
                     }
                 }
             }
             if (-not $Known.Count) { throw 'the service exists, but WMI shows no instance' }
         }
         catch { New-Row 'Problem' 'Reporting Services' '' '' '' $_.Exception.Message }
+        # State: the path, to mask it in the -Debug mail
+        foreach ($Part in $Unread.Keys) {
+            $U = $Unread[$Part]
+            New-Row 'Problem' "$($U.Count) of the Reporting Services $Part" $U.Path '' '' "$($U.Path): $($U.Message)"
+        }
     }
 
     New-Row 'Done' '' '' '' '' ''
@@ -317,7 +427,7 @@ $Scan = {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.4.0'
 $MailDebug = [bool]$PSBoundParameters['Debug']
 $DebugPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
@@ -363,13 +473,17 @@ foreach ($E in $RemoteErrors) {
 }
 $Places = @()
 $Problems = @()
+$ProblemPaths = @()
 foreach ($Server in $Servers) {
     $Rows = @($ByServer[$Server])
     if (@($Rows | Where-Object { $_.Kind -eq 'Done' }).Count -eq 0) {
         $Problems += "${Server}: NOT CHECKED - $(if ($Failed[$Server]) { $Failed[$Server] } else { 'no result' })"
     }
     foreach ($Row in $Rows | Where-Object { $_ -and $_.Kind -ne 'Done' }) {
-        if ($Row.Kind -eq 'Problem') { $Problems += "${Server}: cannot read $($Row.Item) - $(Get-ShortMessage $Row.Note)" }
+        if ($Row.Kind -eq 'Problem') {
+            $Problems += "${Server}: cannot read $($Row.Item) - $(Get-ShortMessage $Row.Note)"
+            if ($Row.State) { $ProblemPaths += $Row.State }
+        }
         else { $Places += $Row | Select-Object @{ n = 'Server'; e = { $Server } }, Kind, Item, State, Account, Sid, Note }
     }
 }
@@ -412,7 +526,7 @@ foreach ($A in $Accounts) {
     Add-Line "##### $($A.Account)"
     foreach ($P in $A.Places) {
         $Extra = @($P.State, $P.Note | Where-Object { $_ }) -join ', '
-        Add-Line ("  {0,-$ServerWidth}{1,-15}{2}{3}" -f $P.Server, $P.Kind, $P.Item, $(if ($Extra) { "  ($Extra)" }))
+        Add-Line ("  {0,-$ServerWidth}{1,-19}{2}{3}" -f $P.Server, $P.Kind, $P.Item, $(if ($Extra) { "  ($Extra)" }))
     }
 }
 if ($Problems.Count) {
@@ -450,7 +564,7 @@ if ($MailDebug) {
         . $Helper
         # Every name in the report must be masked
         $Known = @{}
-        foreach ($P in $Places) { foreach ($Part in $P.Item -split '[\\/]') { if ($Part -and $Part -notin 'SSRS', 'PBIRS', 'MSSQLSERVER') { $Known[$Part] = 'item' } } }
+        foreach ($Path in @($Places | ForEach-Object { $_.Item }) + $ProblemPaths) { foreach ($Part in $Path -split '[\\/]') { if ($Part -and $Part -notin 'SSRS', 'PBIRS', 'MSSQLSERVER') { $Known[$Part] = 'item' } } }
         foreach ($Name in $Names + $Excluded) {
             $Known[$Name] = 'computer'
             if ($Name -notmatch '^[\d.]+$|:') { $Known[$Name.Split('.')[0]] = 'computer' }
